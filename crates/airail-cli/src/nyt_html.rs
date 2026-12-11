@@ -63,15 +63,15 @@ pub const NYT_REFINERY_HTML: &str = r##"<!doctype html>
 
   /* Layout */
   .main {
-    display: grid; grid-template-columns: 390px 1fr; flex: 1; min-height: 0;
+    display: grid; grid-template-columns: 350px minmax(0, 1fr); flex: 1; min-height: 0;
   }
   .left {
     background: var(--panel); border-right: 1px solid var(--border);
     padding: 16px; display: flex; flex-direction: column; gap: 14px; overflow-y: auto;
   }
   .right {
-    background: #0a0c10; padding: 20px 28px 36px; overflow-y: auto;
-    display: flex; flex-direction: column; gap: 16px; align-items: center;
+    background: #0a0c10; padding: 18px 22px 36px; overflow-y: auto;
+    display: flex; flex-direction: column; gap: 14px; align-items: center;
   }
   .section-label {
     font-size: 10.5px; font-weight: 700; text-transform: uppercase; letter-spacing: 0.08em;
@@ -130,8 +130,9 @@ pub const NYT_REFINERY_HTML: &str = r##"<!doctype html>
     width: 100%; max-width: 880px;
     border-radius: 6px;
     box-shadow: 0 24px 64px rgba(0,0,0,0.55);
-    padding: 34px 42px 38px;
+    padding: 28px 30px 32px;
     border: 1px solid #d7d0c2;
+    overflow: hidden;
   }
   .nyt-flag {
     display: flex; justify-content: space-between; align-items: baseline;
@@ -156,9 +157,10 @@ pub const NYT_REFINERY_HTML: &str = r##"<!doctype html>
     display: flex; justify-content: space-between; align-items: center;
   }
   .nyt-cols {
-    display: grid; grid-template-columns: 1fr 245px; gap: 30px;
+    display: grid; grid-template-columns: minmax(0, 1.45fr) minmax(0, 1fr); gap: 22px;
   }
-  .nyt-main { border-right: 1px solid var(--paper-rule); padding-right: 26px; }
+  .nyt-main { border-right: 1px solid var(--paper-rule); padding-right: 20px; min-width: 0; }
+  .nyt-cols aside { min-width: 0; overflow-wrap: break-word; }
   .nyt-nut {
     font-family: var(--font-serif); font-size: 16.5px; line-height: 1.58; margin: 0 0 12px;
     color: #191816;
