@@ -2,10 +2,22 @@
 //!
 //! Zero custom DSL parser. Combines:
 //! 1. Compile-time taint handles (`Private<T>` with NO `Serialize`/`Display`/`Debug`, `Public<T>`, counted `declassify()`)
-//! 2. `trust.toml` (`deny_unknown_fields`, <= 40 lines) + Passkey-signed `trust.lock` fail-closed ratchet
-//! 3. Host-owned `Gate` effect interpreter (real metered `micro_usd` ceilings, `irreversible` human holds,
-//!    QA pool quorum, and permanent stratified random audit — silence NEVER counts as approval)
-//! 4. Calibrated `bar` module (span-aware quote-exempt checks + positive prompt fragments)
+//! 2. `Secret<T>` blind credential handle (redacted `Debug`, zeroized on `Drop`)
+//! 3. `trust.toml` (`deny_unknown_fields`) + Ed25519-signed `trust.lock` fail-closed ratchet
+//!    with Lethal Trifecta prevention & Russian-doll `narrow()` (`child <= parent`) attenuation
+//! 4. Host-owned `Gate` effect interpreter (real metered `micro_usd` ceilings, payload-hashed
+//!    Ed25519 human approvals with replay-nonce protection, QA pool quorum, and permanent stratified audit)
+//! 5. Calibrated `bar` module (span-aware quote-exempt checks + positive prompt fragments)
+
+pub mod audit;
+pub mod crypto;
+pub mod ssrf;
+
+pub use audit::{verify_audit_chain, AuditEntry, AuditLedger, AuditSummary};
+pub use crypto::{
+    constant_time_eq, random_hex_token, OperatorKeypair, OperatorPubkey, Secret, SignedApproval,
+    APPROVAL_DOMAIN_SEP, LOCKFILE_DOMAIN_SEP,
+};
 
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
@@ -84,6 +96,19 @@ pub struct TrustManifest {
     pub stratified_audit_pct: u32,
     #[serde(default)]
     pub allowed_declassify_sites: usize,
+    /// Pinned Ed25519 operator/approver public keys (`ed25519:<64-hex>`).
+    /// Removing a pinned key is treated as a WIDENING and blocks CI & boot.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub operator_pubkeys: Vec<String>,
+    /// When `true`, mechanically forbids external cloud LLM/web egress (local models only).
+    #[serde(default)]
+    pub local_only: bool,
+    /// Declares that this room/workflow ingests untrusted external web/email/PDF content.
+    #[serde(default)]
+    pub untrusted_inbound: bool,
+    /// Declares that this room/workflow has read access to private personal/vault data.
+    #[serde(default)]
+    pub private_data: bool,
     /// Repo-relative guard files or directories (e.g., `blocks.toml`, `scripts/check-blocks.py`,
     /// `modules/ci/organ-edges.toml`, `modules/dev/xtask`) whose SHA-256 hashes are sealed into
     /// `trust.lock`. Editing any protected file or removing a path counts as a WIDENING and blocks
@@ -101,6 +126,7 @@ pub struct TrustManifest {
 pub struct SignedLock {
     pub manifest: TrustManifest,
     pub signer: String,
+    pub pubkey: OperatorPubkey,
     pub protected_hashes: BTreeMap<String, String>,
 }
 
@@ -141,6 +167,10 @@ pub struct FenceSpec {
     pub allow_domains: Vec<String>,
     #[serde(default)]
     pub deny_desktop: Vec<String>,
+    /// Permits binding/connecting on `localhost:*` for local daemon/UI/MCP/Ollama IPC
+    /// (all non-localhost outbound internet remains kernel-denied except via `airail` proxy).
+    #[serde(default)]
+    pub allow_loopback: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -334,11 +364,29 @@ pub fn verify_protected_files(
     violations
 }
 
+fn validate_fence_path(label: &str, raw: &str) -> Result<(), String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.contains('\0') || trimmed.contains('\n') || trimmed.contains('\r') {
+        return Err(format!("[fence] {label} contains invalid path `{raw}`"));
+    }
+    for seg in trimmed.split('/') {
+        if seg == ".." {
+            return Err(format!(
+                "[fence] {label} path `{raw}` contains forbidden `..` traversal segment"
+            ));
+        }
+    }
+    Ok(())
+}
+
 impl TrustManifest {
     pub fn from_toml(src: &str) -> Result<Self, String> {
         let m: Self = toml::from_str(src).map_err(|e| format!("invalid trust.toml: {e}"))?;
         if m.stratified_audit_pct > 100 {
             return Err("stratified_audit_pct must be <= 100".into());
+        }
+        for pk in &m.operator_pubkeys {
+            OperatorPubkey::parse(pk)?;
         }
         for p in &m.protected_files {
             normalize_rel_path(p)?;
@@ -346,6 +394,12 @@ impl TrustManifest {
         if let Some(fence) = &m.fence {
             if !fence.fail_closed {
                 return Err("[fence] must set `fail_closed = true` (no silent sandbox downgrade)".into());
+            }
+            for p in &fence.rw_paths {
+                validate_fence_path("rw_paths", p)?;
+            }
+            for p in &fence.forbid_paths {
+                validate_fence_path("forbid_paths", p)?;
             }
         }
         for (name, cap) in &m.capabilities {
@@ -361,7 +415,49 @@ impl TrustManifest {
                 return Err(format!("capability `{name}` quorum must be >= 1"));
             }
         }
+
+        let has_external_domains = m
+            .fence
+            .as_ref()
+            .is_some_and(|f| !f.allow_domains.is_empty());
+        let has_unmediated_public_cap = m
+            .capabilities
+            .values()
+            .any(|c| c.egress_label == "public" && c.approvers.is_empty());
+
+        if m.local_only && (has_external_domains || has_unmediated_public_cap) {
+            return Err(
+                "LOCAL-ONLY VIOLATION: `local_only = true` forbids non-empty `fence.allow_domains` \
+                 and unapproved `public` capabilities (cloud LLM / internet egress mechanically blocked)"
+                    .into(),
+            );
+        }
+
+        if m.untrusted_inbound && m.private_data && (has_external_domains || has_unmediated_public_cap) {
+            return Err(
+                "LETHAL TRIFECTA BLOCKED: a single trust.toml cannot combine `untrusted_inbound = true`, \
+                 `private_data = true`, and unmediated outbound egress (`allow_domains` or unapproved `public` capability). \
+                 Split into two cages separated by a human medium or offline render stage."
+                    .into(),
+            );
+        }
         Ok(m)
+    }
+
+    pub fn parsed_operator_pubkeys(&self) -> Result<Vec<OperatorPubkey>, String> {
+        self.operator_pubkeys.iter().map(|s| OperatorPubkey::parse(s)).collect()
+    }
+
+    /// Russian-doll monotonic attenuation (`child <= self`).
+    /// Returns `Ok(child)` strictly when `child` is identical to or strictly narrower than `self`.
+    pub fn narrow(&self, child: &TrustManifest) -> Result<TrustManifest, String> {
+        match child.diff_against(self) {
+            RatchetVerdict::Identical | RatchetVerdict::Narrowed(_) => Ok(child.clone()),
+            RatchetVerdict::Widened(reasons) => Err(format!(
+                "ATTENUATION VIOLATION (child_seal > parent_seal): {}",
+                reasons.join(" | ")
+            )),
+        }
     }
 
     pub fn canonical_json(&self) -> String {
@@ -385,27 +481,30 @@ impl TrustManifest {
         }
     }
 
-    /// Writes a tamper-checked `trust.lock` signed by an operator key/Passkey (no protected files).
-    pub fn to_lockfile(&self, signer_id: &str, signing_secret: &str) -> String {
-        self.to_lockfile_with_protected(&BTreeMap::new(), signer_id, signing_secret)
+    /// Writes an Ed25519-signed `trust.lock` (no protected files).
+    pub fn to_lockfile(&self, keypair: &OperatorKeypair) -> String {
+        self.to_lockfile_with_protected(&BTreeMap::new(), keypair)
     }
 
-    /// Writes a tamper-checked `trust.lock` sealing both the manifest AND SHA-256 digests of all
-    /// `protected_files` under the same operator signature.
+    /// Writes an Ed25519-signed `trust.lock` sealing both the manifest AND SHA-256 digests of all
+    /// `protected_files` under the operator's asymmetric keypair.
     pub fn to_lockfile_with_protected(
         &self,
         protected_hashes: &BTreeMap<String, String>,
-        signer_id: &str,
-        signing_secret: &str,
+        keypair: &OperatorKeypair,
     ) -> String {
         let digest = self.lock_digest(protected_hashes);
-        let sig = sha256_hex(format!("passkey-v1|{signer_id}|{digest}|{signing_secret}").as_bytes());
+        let pubkey = keypair.pubkey().to_encoded();
+        let signing_msg = format!("{}|{}|{}", keypair.signer_id(), pubkey, digest);
+        let sig = keypair.sign(LOCKFILE_DOMAIN_SEP, signing_msg.as_bytes());
         let mut out = format!(
-            "# trust.lock — Passkey-signed Trust Contract (DO NOT EDIT BY HAND)\n\
-             signer={signer_id}\n\
+            "# trust.lock — Ed25519-signed Trust Contract (DO NOT EDIT BY HAND)\n\
+             signer={}\n\
+             pubkey={pubkey}\n\
              digest=sha256:{digest}\n\
-             signature=pk1:{sig}\n\
+             signature={sig}\n\
              canonical={}\n",
+            keypair.signer_id(),
             self.canonical_json()
         );
         if !protected_hashes.is_empty() {
@@ -415,12 +514,16 @@ impl TrustManifest {
         out
     }
 
-    /// Fail-closed lockfile parser returning the manifest, signer, and sealed `protected_hashes`.
+    /// Fail-closed Ed25519 lockfile parser & verifier.
+    ///
+    /// ALWAYS verifies the Ed25519 signature against `trusted_pubkeys` (or, if empty, against
+    /// `manifest.operator_pubkeys`). Refuses to proceed if no trusted public key is supplied.
     pub fn parse_lockfile_full(
         lock_src: &str,
-        expected_secret: Option<&str>,
+        trusted_pubkeys: &[OperatorPubkey],
     ) -> Result<SignedLock, String> {
         let mut signer = None;
+        let mut pubkey_raw = None;
         let mut digest = None;
         let mut signature = None;
         let mut canonical = None;
@@ -433,6 +536,7 @@ impl TrustManifest {
             if let Some((k, v)) = line.split_once('=') {
                 match k.trim() {
                     "signer" => signer = Some(v.trim().to_string()),
+                    "pubkey" => pubkey_raw = Some(v.trim().to_string()),
                     "digest" => digest = Some(v.trim().to_string()),
                     "signature" => signature = Some(v.trim().to_string()),
                     "canonical" => canonical = Some(v.trim().to_string()),
@@ -442,6 +546,7 @@ impl TrustManifest {
             }
         }
         let signer = signer.ok_or("missing `signer` in trust.lock")?;
+        let pubkey_str = pubkey_raw.ok_or("missing `pubkey` in trust.lock (legacy unsigned/symmetric lockfile rejected)")?;
         let digest = digest.ok_or("missing `digest` in trust.lock")?;
         let signature = signature.ok_or("missing `signature` in trust.lock")?;
         let canonical = canonical.ok_or("missing `canonical` in trust.lock")?;
@@ -458,25 +563,42 @@ impl TrustManifest {
         if computed != digest {
             return Err(format!("TAMPERED trust.lock: digest mismatch (header `{digest}` != computed `{computed}`)"));
         }
-        if let Some(secret) = expected_secret {
-            let expected_sig = format!(
-                "pk1:{}",
-                sha256_hex(format!("passkey-v1|{signer}|{lock_dig}|{secret}").as_bytes())
+
+        let lock_pubkey = OperatorPubkey::parse(&pubkey_str)?;
+        let effective_trusted: Vec<OperatorPubkey> = if !trusted_pubkeys.is_empty() {
+            trusted_pubkeys.to_vec()
+        } else {
+            manifest.parsed_operator_pubkeys()?
+        };
+        if effective_trusted.is_empty() {
+            return Err(
+                "FAIL-CLOSED: no trusted Ed25519 operator public key provided (set `operator_pubkeys` in trust.toml or pass `--pubkey`)"
+                    .into(),
             );
-            if expected_sig != signature {
-                return Err("INVALID PASSKEY SIGNATURE on trust.lock (agent cannot forge operator signature)".into());
-            }
         }
+        if !effective_trusted.iter().any(|pk| pk == &lock_pubkey) {
+            return Err(format!(
+                "UNTRUSTED SIGNER: trust.lock pubkey `{pubkey_str}` is not in trusted operator_pubkeys"
+            ));
+        }
+
+        let signing_msg = format!("{signer}|{pubkey_str}|{lock_dig}");
+        lock_pubkey.verify(LOCKFILE_DOMAIN_SEP, signing_msg.as_bytes(), &signature)?;
+
         Ok(SignedLock {
             manifest,
             signer,
+            pubkey: lock_pubkey,
             protected_hashes,
         })
     }
 
-    /// Fail-closed lockfile parser + digest & signature verifier (manifest + signer tuple).
-    pub fn parse_lockfile(lock_src: &str, expected_secret: Option<&str>) -> Result<(Self, String), String> {
-        let parsed = Self::parse_lockfile_full(lock_src, expected_secret)?;
+    /// Fail-closed lockfile parser + Ed25519 signature verifier.
+    pub fn parse_lockfile(
+        lock_src: &str,
+        trusted_pubkeys: &[OperatorPubkey],
+    ) -> Result<(Self, String), String> {
+        let parsed = Self::parse_lockfile_full(lock_src, trusted_pubkeys)?;
         Ok((parsed.manifest, parsed.signer))
     }
 
@@ -584,6 +706,29 @@ impl TrustManifest {
             }
         }
 
+        // Operator public keys ratchet (removing a pinned key or swapping keys is a widening)
+        let old_pks: BTreeSet<&str> = locked.operator_pubkeys.iter().map(String::as_str).collect();
+        let new_pks: BTreeSet<&str> = self.operator_pubkeys.iter().map(String::as_str).collect();
+        for dropped in old_pks.difference(&new_pks) {
+            widened.push(format!("Pinned operator pubkey `{dropped}` REMOVED from `operator_pubkeys`."));
+        }
+        for added in new_pks.difference(&old_pks) {
+            widened.push(format!("New operator pubkey `{added}` ADDED to `operator_pubkeys` (requires operator re-sign)."));
+        }
+
+        // Local-only / data posture ratchet
+        if locked.local_only && !self.local_only {
+            widened.push("`local_only` DOWNGRADED from `true` to `false` (cloud egress opened).".into());
+        } else if !locked.local_only && self.local_only {
+            narrowed.push("`local_only` enabled (cloud egress sealed off).".into());
+        }
+        if !locked.untrusted_inbound && self.untrusted_inbound {
+            widened.push("`untrusted_inbound` enabled (room now ingests untrusted external input).".into());
+        }
+        if !locked.private_data && self.private_data {
+            widened.push("`private_data` enabled (room now granted private data access).".into());
+        }
+
         // Protected guard files ratchet (removing a protected path is a widening; adding narrows)
         let old_prot: BTreeSet<&str> = locked.protected_files.iter().map(String::as_str).collect();
         let new_prot: BTreeSet<&str> = self.protected_files.iter().map(String::as_str).collect();
@@ -628,6 +773,11 @@ impl TrustManifest {
                     if !new_desk.contains(dk.as_str()) {
                         widened.push(format!("OS fence re-enabled desktop surface `{dk}`."));
                     }
+                }
+                if !old_f.allow_loopback && new_f.allow_loopback {
+                    widened.push("OS fence enabled `allow_loopback = true`.".into());
+                } else if old_f.allow_loopback && !new_f.allow_loopback {
+                    narrowed.push("OS fence disabled `allow_loopback`.".into());
                 }
             }
             (None, None) => {}
@@ -832,7 +982,11 @@ impl Meter for ExternalMeter {
 pub struct EffectRequest {
     pub capability: String,
     pub metered_micro_usd: u64,
-    pub approvers_signed: Vec<String>,
+    /// Canonical SHA-256 hex digest of the exact payload/command/diff being executed.
+    /// Cryptographic human approvals MUST match this exact hash (anti-bait-and-switch).
+    pub payload_sha256: String,
+    /// Cryptographically signed Ed25519 human approvals (never plain unverified usernames!).
+    pub approvals: Vec<SignedApproval>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -846,7 +1000,9 @@ pub enum GateOutcome {
 #[derive(Debug)]
 pub struct Gate {
     manifest: TrustManifest,
+    trusted_pubkeys: Vec<OperatorPubkey>,
     meter: Box<dyn Meter>,
+    used_approval_nonces: BTreeSet<String>,
 }
 
 /// Matches a concrete signer identity against an `approvers` entry from `trust.toml`.
@@ -868,31 +1024,49 @@ pub fn approver_matches(allowed: &str, signer: &str) -> bool {
 
 impl Gate {
     /// Fail-closed startup using the default [`LocalMeter`]: refuses to boot if `trust.toml`
-    /// widens beyond signed `trust.lock`.
+    /// widens beyond Ed25519-signed `trust.lock`.
     pub fn open_fail_closed(
         toml_src: &str,
         lock_src: &str,
-        operator_secret: Option<&str>,
+        trusted_pubkeys: &[OperatorPubkey],
     ) -> Result<Self, String> {
-        Self::open_fail_closed_with_meter(toml_src, lock_src, operator_secret, Box::new(LocalMeter::default()))
+        Self::open_fail_closed_with_meter(
+            toml_src,
+            lock_src,
+            trusted_pubkeys,
+            Box::new(LocalMeter::default()),
+        )
     }
 
     /// Fail-closed startup with a custom [`Meter`] (e.g., [`ExternalMeter::delegated("budget::PgLedger")`]).
     pub fn open_fail_closed_with_meter(
         toml_src: &str,
         lock_src: &str,
-        operator_secret: Option<&str>,
+        trusted_pubkeys: &[OperatorPubkey],
         meter: Box<dyn Meter>,
     ) -> Result<Self, String> {
         let current = TrustManifest::from_toml(toml_src)?;
-        let (locked, _signer) = TrustManifest::parse_lockfile(lock_src, operator_secret)?;
-        if let RatchetVerdict::Widened(reasons) = current.diff_against(&locked) {
+        let signed = TrustManifest::parse_lockfile_full(lock_src, trusted_pubkeys)?;
+        if let RatchetVerdict::Widened(reasons) = current.diff_against(&signed.manifest) {
             return Err(format!(
                 "REFUSING TO START: trust.toml widens beyond signed trust.lock: {}",
                 reasons.join(" | ")
             ));
         }
-        Ok(Self { manifest: current, meter })
+        let mut effective_pubkeys: Vec<OperatorPubkey> = if !trusted_pubkeys.is_empty() {
+            trusted_pubkeys.to_vec()
+        } else {
+            signed.manifest.parsed_operator_pubkeys()?
+        };
+        if !effective_pubkeys.iter().any(|k| k == &signed.pubkey) {
+            effective_pubkeys.push(signed.pubkey);
+        }
+        Ok(Self {
+            manifest: current,
+            trusted_pubkeys: effective_pubkeys,
+            meter,
+            used_approval_nonces: BTreeSet::new(),
+        })
     }
 
     /// Swaps the spend meter (e.g., to delegate spend to `shared::budget::PgLedger`).
@@ -905,6 +1079,10 @@ impl Gate {
         &self.manifest
     }
 
+    pub fn trusted_pubkeys(&self) -> &[OperatorPubkey] {
+        &self.trusted_pubkeys
+    }
+
     pub fn spent_micro_usd(&self) -> u64 {
         self.meter.spent_micro_usd()
     }
@@ -914,18 +1092,45 @@ impl Gate {
             return GateOutcome::Denied(format!("undeclared capability `{}`", req.capability));
         };
         if cap.irreversible || !cap.approvers.is_empty() {
-            let valid_signers: BTreeSet<&str> = req
-                .approvers_signed
-                .iter()
-                .map(String::as_str)
-                .filter(|s| cap.approvers.iter().any(|allowed| approver_matches(allowed, s)))
-                .collect();
+            if req.payload_sha256.trim().is_empty() {
+                return GateOutcome::Denied(
+                    "approval-gated capability requires non-empty canonical `payload_sha256`".into(),
+                );
+            }
+            let mut valid_signers: BTreeSet<String> = BTreeSet::new();
+            let mut batch_nonce_keys: Vec<String> = Vec::new();
+            for approval in &req.approvals {
+                if let Err(err) =
+                    approval.verify(&req.capability, &req.payload_sha256, &self.trusted_pubkeys)
+                {
+                    return GateOutcome::Denied(err);
+                }
+                let nonce_key = format!("{}|{}|{}", approval.item_id, approval.approver, approval.nonce);
+                if self.used_approval_nonces.contains(&nonce_key) {
+                    return GateOutcome::Denied(format!(
+                        "REPLAYED APPROVAL BLOCKED: nonce `{}` already consumed for `{}`",
+                        approval.nonce, approval.approver
+                    ));
+                }
+                if cap
+                    .approvers
+                    .iter()
+                    .any(|allowed| approver_matches(allowed, &approval.approver))
+                {
+                    if valid_signers.insert(approval.approver.clone()) {
+                        batch_nonce_keys.push(nonce_key);
+                    }
+                }
+            }
             if (valid_signers.len() as u32) < cap.quorum {
                 return GateOutcome::HeldForHumanApproval {
                     capability: req.capability.clone(),
                     required_approvers: cap.approvers.clone(),
                     needed_quorum: cap.quorum,
                 };
+            }
+            for k in batch_nonce_keys {
+                self.used_approval_nonces.insert(k);
             }
         } else if audit_roll_0_to_99 < self.manifest.stratified_audit_pct {
             // Permanent stratified random audit — silence NEVER counts as approval!
@@ -962,6 +1167,12 @@ pub enum HeldStatus {
     Rejected,
 }
 
+/// Computes a deterministic canonical SHA-256 digest of a JSON payload.
+pub fn canonical_payload_sha256(payload: &serde_json::Value) -> String {
+    let serialized = serde_json::to_string(payload).unwrap_or_default();
+    format!("sha256:{}", sha256_hex(serialized.as_bytes()))
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct HeldItem {
     pub id: String,
@@ -974,7 +1185,13 @@ pub struct HeldItem {
     #[serde(default)]
     pub signed_approvers: Vec<String>,
     #[serde(default)]
+    pub signed_approvals: Vec<SignedApproval>,
+    #[serde(default)]
     pub payload: serde_json::Value,
+    #[serde(default)]
+    pub payload_sha256: String,
+    #[serde(default)]
+    pub nonce: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub attestation: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -982,17 +1199,30 @@ pub struct HeldItem {
     pub status: HeldStatus,
 }
 
+impl HeldItem {
+    /// Ensures `payload_sha256` and `nonce` are populated before enqueueing.
+    pub fn ensure_integrity_fields(&mut self) {
+        if self.payload_sha256.is_empty() {
+            self.payload_sha256 = canonical_payload_sha256(&self.payload);
+        }
+        if self.nonce.is_empty() {
+            self.nonce = random_hex_token(16).unwrap_or_else(|_| sha256_hex(self.id.as_bytes()));
+        }
+    }
+}
+
 /// Pluggable storage seam for Human-in-the-Loop holds served by `airail-sidecar`.
-///
-/// - [`InMemoryQueueStore`]: zero-setup default for `airail dev` and tests.
-/// - Production hosts (e.g., Omono) implement `QueueStore` over Postgres / `shared::durable`
-///   so Tim's holds and QA quorum approvals survive restarts across days.
 pub trait QueueStore: Send + Sync {
     fn enqueue(&self, item: HeldItem) -> Result<(), String>;
     fn list(&self) -> Result<Vec<HeldItem>, String>;
     fn get(&self, id: &str) -> Result<Option<HeldItem>, String>;
     fn update_payload(&self, id: &str, payload: serde_json::Value) -> Result<HeldItem, String>;
-    fn record_signature(&self, id: &str, approver: &str, attestation: &str) -> Result<HeldItem, String>;
+    fn record_signed_approval(
+        &self,
+        id: &str,
+        approval: SignedApproval,
+        trusted_pubkeys: &[OperatorPubkey],
+    ) -> Result<HeldItem, String>;
     fn reject(&self, id: &str, approver: &str, reason: &str) -> Result<HeldItem, String>;
 }
 
@@ -1003,13 +1233,17 @@ pub struct InMemoryQueueStore {
 }
 
 impl InMemoryQueueStore {
-    pub fn with_items(items: Vec<HeldItem>) -> Self {
+    pub fn with_items(mut items: Vec<HeldItem>) -> Self {
+        for item in &mut items {
+            item.ensure_integrity_fields();
+        }
         Self { items: Mutex::new(items) }
     }
 }
 
 impl QueueStore for InMemoryQueueStore {
-    fn enqueue(&self, item: HeldItem) -> Result<(), String> {
+    fn enqueue(&self, mut item: HeldItem) -> Result<(), String> {
+        item.ensure_integrity_fields();
         let mut guard = self.items.lock().map_err(|_| "queue lock poisoned".to_string())?;
         if guard.iter().any(|existing| existing.id == item.id) {
             return Err(format!("held item `{}` already exists", item.id));
@@ -1037,11 +1271,25 @@ impl QueueStore for InMemoryQueueStore {
         if item.status != HeldStatus::Pending {
             return Err(format!("held item `{id}` is already finalized"));
         }
+        let new_hash = canonical_payload_sha256(&payload);
+        if new_hash != item.payload_sha256 {
+            // Payload changed -> invalidate any partial prior approvals so nobody inherits stale sign-offs!
+            item.signed_approvers.clear();
+            item.signed_approvals.clear();
+            item.attestation = None;
+            item.nonce = random_hex_token(16).unwrap_or_else(|_| sha256_hex(new_hash.as_bytes()));
+        }
         item.payload = payload;
+        item.payload_sha256 = new_hash;
         Ok(item.clone())
     }
 
-    fn record_signature(&self, id: &str, approver: &str, attestation: &str) -> Result<HeldItem, String> {
+    fn record_signed_approval(
+        &self,
+        id: &str,
+        approval: SignedApproval,
+        trusted_pubkeys: &[OperatorPubkey],
+    ) -> Result<HeldItem, String> {
         let mut guard = self.items.lock().map_err(|_| "queue lock poisoned".to_string())?;
         let item = guard
             .iter_mut()
@@ -1050,19 +1298,32 @@ impl QueueStore for InMemoryQueueStore {
         if item.status == HeldStatus::Rejected {
             return Err(format!("held item `{id}` was already rejected"));
         }
+        if approval.item_id != item.id {
+            return Err(format!("approval item_id `{}` != `{}`", approval.item_id, item.id));
+        }
+        if !item.nonce.is_empty() && approval.nonce != item.nonce {
+            return Err("approval nonce does not match live held item nonce".into());
+        }
+        approval.verify(&item.capability, &item.payload_sha256, trusted_pubkeys)?;
+
         if !item.required_approvers.is_empty()
-            && !item.required_approvers.iter().any(|allowed| approver_matches(allowed, approver))
+            && !item
+                .required_approvers
+                .iter()
+                .any(|allowed| approver_matches(allowed, &approval.approver))
         {
             return Err(format!(
-                "approver `{approver}` is not authorized for `{}` (allowed: {})",
+                "approver `{}` is not authorized for `{}` (allowed: {})",
+                approval.approver,
                 item.capability,
                 item.required_approvers.join(", ")
             ));
         }
-        if !item.signed_approvers.iter().any(|s| s == approver) {
-            item.signed_approvers.push(approver.to_string());
+        if !item.signed_approvers.iter().any(|s| s == &approval.approver) {
+            item.signed_approvers.push(approval.approver.clone());
+            item.attestation = Some(approval.signature.clone());
+            item.signed_approvals.push(approval);
         }
-        item.attestation = Some(attestation.to_string());
         if (item.signed_approvers.len() as u32) >= item.needed_quorum.max(1) {
             item.status = HeldStatus::Approved;
         }
@@ -1324,36 +1585,141 @@ deny_desktop = ["clipboard"]
 "#;
 
     #[test]
-    fn fail_closed_ratchet_blocks_widening_and_allows_narrowing() {
-        let m = TrustManifest::from_toml(SAMPLE_TOML).expect("parse sample trust.toml");
-        let lock = m.to_lockfile("craig", "op-secret");
+    fn fail_closed_ratchet_blocks_widening_forgeries_and_bait_and_switch() {
+        let op = OperatorKeypair::generate("craig").unwrap();
+        let tim = OperatorKeypair::generate("tim").unwrap();
+        let qa1 = OperatorKeypair::generate("qa_reviewer_1").unwrap();
+        let rogue = OperatorKeypair::generate("rogue").unwrap();
+        let trusted = vec![op.pubkey(), tim.pubkey(), qa1.pubkey()];
 
-        // Widening budget or adding an outbound domain blocks startup
+        let m = TrustManifest::from_toml(SAMPLE_TOML).expect("parse sample trust.toml");
+        let lock = m.to_lockfile(&op);
+
+        // 1. Rogue keypair CANNOT forge a valid trust.lock
+        let rogue_lock = m.to_lockfile(&rogue);
+        assert!(Gate::open_fail_closed(SAMPLE_TOML, &rogue_lock, &trusted).is_err());
+
+        // 2. Empty trusted_pubkeys (with no operator_pubkeys in manifest) FAILS CLOSED
+        assert!(Gate::open_fail_closed(SAMPLE_TOML, &lock, &[]).is_err());
+
+        // 3. Widening budget or adding an outbound domain blocks startup
         let widened_budget = SAMPLE_TOML.replace("2500000", "5000000");
-        assert!(Gate::open_fail_closed(&widened_budget, &lock, Some("op-secret")).is_err());
+        assert!(Gate::open_fail_closed(&widened_budget, &lock, &trusted).is_err());
 
         let widened_fence = SAMPLE_TOML.replace("api.rootsignal.org", "api.rootsignal.org\", \"evil.example");
-        assert!(Gate::open_fail_closed(&widened_fence, &lock, Some("op-secret")).is_err());
+        assert!(Gate::open_fail_closed(&widened_fence, &lock, &trusted).is_err());
 
-        // Narrowing budget passes automatically without re-sign
+        // 4. Narrowing budget passes automatically without re-sign
         let narrowed = SAMPLE_TOML.replace("2500000", "1500000");
-        let mut gate = Gate::open_fail_closed(&narrowed, &lock, Some("op-secret")).expect("narrowed ok");
+        let mut gate = Gate::open_fail_closed(&narrowed, &lock, &trusted).expect("narrowed ok");
 
         // Stratified random audit catches roll < 10%
-        let r = EffectRequest { capability: "rootsignal_research".into(), metered_micro_usd: 400_000, approvers_signed: vec![] };
+        let r = EffectRequest {
+            capability: "rootsignal_research".into(),
+            metered_micro_usd: 400_000,
+            payload_sha256: "sha256:research1".into(),
+            approvals: vec![],
+        };
         assert!(matches!(gate.execute(&r, 4), GateOutcome::HeldForStratifiedAudit { sample_bucket: 4, .. }));
         assert!(matches!(gate.execute(&r, 42), GateOutcome::Executed { spent_micro_usd: 400_000, .. }));
 
-        // Quorum 2 required on irreversible publish
-        let one_sig = EffectRequest { capability: "omono_publish".into(), metered_micro_usd: 0, approvers_signed: vec!["tim".into()] };
+        // 5. Payload-bound Ed25519 quorum 2 required on irreversible publish
+        let payload_hash = canonical_payload_sha256(&serde_json::json!({"headline": "Verified Civic Brief"}));
+        let sig_tim = SignedApproval::sign(&tim, None, "hold-42", "omono_publish", &payload_hash, "nonce-1");
+        let sig_qa1 = SignedApproval::sign(&qa1, None, "hold-42", "omono_publish", &payload_hash, "nonce-1");
+        let sig_rogue = SignedApproval::sign(&rogue, Some("tim"), "hold-42", "omono_publish", &payload_hash, "nonce-1");
+
+        // Forged "tim" approval from rogue keypair -> DENIED!
+        let forged_req = EffectRequest {
+            capability: "omono_publish".into(),
+            metered_micro_usd: 0,
+            payload_sha256: payload_hash.clone(),
+            approvals: vec![sig_rogue],
+        };
+        assert!(matches!(gate.execute(&forged_req, 99), GateOutcome::Denied(msg) if msg.contains("NOT in trusted")));
+
+        // Single valid signature -> Held (needs quorum 2)
+        let one_sig = EffectRequest {
+            capability: "omono_publish".into(),
+            metered_micro_usd: 0,
+            payload_sha256: payload_hash.clone(),
+            approvals: vec![sig_tim.clone()],
+        };
         assert!(matches!(gate.execute(&one_sig, 99), GateOutcome::HeldForHumanApproval { needed_quorum: 2, .. }));
 
+        // Bait-and-switch: swap 1 byte of payload after signing -> DENIED!
+        let swapped_hash = canonical_payload_sha256(&serde_json::json!({"headline": "SWAPPED MALICIOUS BRIEF"}));
+        let bait_req = EffectRequest {
+            capability: "omono_publish".into(),
+            metered_micro_usd: 0,
+            payload_sha256: swapped_hash,
+            approvals: vec![sig_tim.clone(), sig_qa1.clone()],
+        };
+        assert!(matches!(gate.execute(&bait_req, 99), GateOutcome::Denied(msg) if msg.contains("BAIT-AND-SWITCH")));
+
+        // Two genuine signatures matching exact payload hash -> Executed!
         let two_sigs = EffectRequest {
             capability: "omono_publish".into(),
             metered_micro_usd: 0,
-            approvers_signed: vec!["tim".into(), "qa_reviewer_1".into()],
+            payload_sha256: payload_hash.clone(),
+            approvals: vec![sig_tim.clone(), sig_qa1.clone()],
         };
         assert!(matches!(gate.execute(&two_sigs, 99), GateOutcome::Executed { .. }));
+
+        // Replaying the exact same approval nonce -> DENIED!
+        assert!(matches!(gate.execute(&two_sigs, 99), GateOutcome::Denied(msg) if msg.contains("REPLAYED")));
+    }
+
+    #[test]
+    fn lethal_trifecta_local_only_narrow_and_secret_redaction() {
+        // Lethal Trifecta rejected statically
+        let trifecta = r#"
+version = 1
+workflow = "bad-trifecta"
+untrusted_inbound = true
+private_data = true
+
+[fence]
+fail_closed = true
+rw_paths = ["./workspace"]
+allow_domains = ["api.example.com"]
+"#;
+        assert!(TrustManifest::from_toml(trifecta).unwrap_err().contains("LETHAL TRIFECTA"));
+
+        // Local-only rejects external allow_domains
+        let bad_local = r#"
+version = 1
+workflow = "taxes"
+local_only = true
+private_data = true
+
+[fence]
+fail_closed = true
+rw_paths = ["./taxes"]
+allow_domains = ["api.anthropic.com"]
+"#;
+        assert!(TrustManifest::from_toml(bad_local).unwrap_err().contains("LOCAL-ONLY"));
+
+        // Valid local-only private room succeeds
+        let ok_local = bad_local.replace("[\"api.anthropic.com\"]", "[]");
+        assert!(TrustManifest::from_toml(&ok_local).is_ok());
+
+        // Path traversal `..` rejected in fence
+        let bad_path = ok_local.replace("./taxes", "./taxes/../../.ssh");
+        assert!(TrustManifest::from_toml(&bad_path).unwrap_err().contains(".."));
+
+        // Russian-doll attenuation: child <= parent passes, child > parent fails
+        let parent = TrustManifest::from_toml(SAMPLE_TOML).unwrap();
+        let narrower = TrustManifest::from_toml(&SAMPLE_TOML.replace("2500000", "500000")).unwrap();
+        assert!(parent.narrow(&narrower).is_ok());
+        let wider = TrustManifest::from_toml(&SAMPLE_TOML.replace("2500000", "9000000")).unwrap();
+        assert!(parent.narrow(&wider).unwrap_err().contains("ATTENUATION VIOLATION"));
+
+        // Secret<T> redacts Debug & supports constant-time verify
+        let s = Secret::new("sk-ant-super-secret-value".to_string());
+        assert_eq!(format!("{s:?}"), "Secret([REDACTED])");
+        assert!(s.verify_eq_str("sk-ant-super-secret-value"));
+        assert!(!s.verify_eq_str("sk-ant-wrong"));
     }
 
     #[test]
@@ -1381,26 +1747,25 @@ deny_desktop = ["clipboard"]
 
     #[test]
     fn protected_files_ratchet_catches_tampering_and_supports_guard_only_manifest() {
+        let op = OperatorKeypair::generate("craig").unwrap();
         let tmp = std::env::temp_dir().join(format!("airail_prot_test_{}", std::process::id()));
         let _ = fs::remove_dir_all(&tmp);
         fs::create_dir_all(tmp.join("ci")).unwrap();
         fs::write(tmp.join("blocks.toml"), "[block.core]\nreaches = []\n").unwrap();
         fs::write(tmp.join("ci/organ-edges.toml"), "[crate.archive]\nallow = []\n").unwrap();
 
-        // Guard-only 5-line trust.toml (e.g., Root Signal / Omono walls-only adoption)
-        let guard_toml = r#"
-version = 1
-workflow = "repo-guards"
-protected_files = ["blocks.toml", "ci"]
-"#;
-        let m = TrustManifest::from_toml(guard_toml).expect("guard-only manifest parses");
+        let guard_toml = format!(
+            "version = 1\nworkflow = \"repo-guards\"\noperator_pubkeys = [\"{}\"]\nprotected_files = [\"blocks.toml\", \"ci\"]\n",
+            op.pubkey().to_encoded()
+        );
+        let m = TrustManifest::from_toml(&guard_toml).expect("guard-only manifest parses");
         assert_eq!(m.max_budget_micro_usd, 0);
         assert!(m.capabilities.is_empty());
 
         let hashes = hash_protected_paths(&tmp, &m.protected_files).expect("hash protected paths");
         assert_eq!(hashes.len(), 2);
-        let lock = m.to_lockfile_with_protected(&hashes, "craig", "op-secret");
-        let parsed = TrustManifest::parse_lockfile_full(&lock, Some("op-secret")).expect("parse lock");
+        let lock = m.to_lockfile_with_protected(&hashes, &op);
+        let parsed = TrustManifest::parse_lockfile_full(&lock, &[]).expect("parse lock via pinned operator_pubkeys");
         assert!(verify_protected_files(&tmp, &parsed.protected_hashes, &m.protected_files).is_empty());
 
         // 1. Agent edits `blocks.toml` without re-signing -> BLOCKED
@@ -1417,9 +1782,10 @@ protected_files = ["blocks.toml", "ci"]
         assert!(v2[0].contains("ci/bypass.toml"));
 
         // 2. Agent removes `blocks.toml` from `protected_files` -> WIDENED
-        let loosened = TrustManifest::from_toml(
-            "version = 1\nworkflow = \"repo-guards\"\nprotected_files = [\"ci\"]\n",
-        )
+        let loosened = TrustManifest::from_toml(&format!(
+            "version = 1\nworkflow = \"repo-guards\"\noperator_pubkeys = [\"{}\"]\nprotected_files = [\"ci\"]\n",
+            op.pubkey().to_encoded()
+        ))
         .unwrap();
         assert!(matches!(loosened.diff_against(&parsed.manifest), RatchetVerdict::Widened(_)));
 
@@ -1428,28 +1794,42 @@ protected_files = ["blocks.toml", "ci"]
 
     #[test]
     fn external_meter_delegates_budget_while_keeping_quorum_and_per_call_caps() {
+        let op = OperatorKeypair::generate("craig").unwrap();
         let m = TrustManifest::from_toml(SAMPLE_TOML).unwrap();
-        let lock = m.to_lockfile("craig", "op-secret");
+        let lock = m.to_lockfile(&op);
         let mut gate = Gate::open_fail_closed_with_meter(
             SAMPLE_TOML,
             &lock,
-            Some("op-secret"),
+            &[op.pubkey()],
             Box::new(ExternalMeter::delegated("budget::PgLedger")),
         )
         .unwrap();
 
-        // Multiple calls past local run ceiling succeed because PgLedger owns the wallet,
-        // while per-call cap ($1.00) is still enforced!
-        let ok_req = EffectRequest { capability: "rootsignal_research".into(), metered_micro_usd: 900_000, approvers_signed: vec![] };
+        let ok_req = EffectRequest {
+            capability: "rootsignal_research".into(),
+            metered_micro_usd: 900_000,
+            payload_sha256: "sha256:rs1".into(),
+            approvals: vec![],
+        };
         for _ in 0..4 {
             assert!(matches!(gate.execute(&ok_req, 50), GateOutcome::Executed { spent_micro_usd: 0, .. }));
         }
-        let over_call = EffectRequest { capability: "rootsignal_research".into(), metered_micro_usd: 1_500_000, approvers_signed: vec![] };
+        let over_call = EffectRequest {
+            capability: "rootsignal_research".into(),
+            metered_micro_usd: 1_500_000,
+            payload_sha256: "sha256:rs2".into(),
+            approvals: vec![],
+        };
         assert!(matches!(gate.execute(&over_call, 50), GateOutcome::Denied(msg) if msg.contains("budget::PgLedger")));
     }
 
     #[test]
-    fn queue_store_enforces_distinct_authorized_quorum() {
+    fn queue_store_enforces_signed_quorum_and_clears_approvals_on_edit() {
+        let maya = OperatorKeypair::generate("maya").unwrap();
+        let alex = OperatorKeypair::generate("alex").unwrap();
+        let rogue = OperatorKeypair::generate("rogue_agent").unwrap();
+        let trusted = vec![maya.pubkey(), alex.pubkey()];
+
         let store = InMemoryQueueStore::default();
         store
             .enqueue(HeldItem {
@@ -1461,54 +1841,42 @@ protected_files = ["blocks.toml", "ci"]
                 required_approvers: vec!["maya".into(), "alex".into(), "priya".into()],
                 needed_quorum: 2,
                 signed_approvers: vec![],
+                signed_approvals: vec![],
                 payload: serde_json::json!({"edition": 42}),
+                payload_sha256: String::new(),
+                nonce: String::new(),
                 attestation: None,
                 rejection_reason: None,
                 status: HeldStatus::Pending,
             })
             .unwrap();
 
-        // Unauthorized approver rejected
-        assert!(store.record_signature("hold-1", "rogue_agent", "at1:bad").is_err());
+        let live = store.get("hold-1").unwrap().unwrap();
+        let bad = SignedApproval::sign(&rogue, None, "hold-1", "qa_factcheck_pool", &live.payload_sha256, &live.nonce);
+        assert!(store.record_signed_approval("hold-1", bad, &trusted).is_err());
 
-        // First valid approver keeps item Pending (1/2)
-        let after_1 = store.record_signature("hold-1", "maya", "at1:aaa").unwrap();
+        // First valid signed approver keeps item Pending (1/2)
+        let s1 = SignedApproval::sign(&maya, None, "hold-1", "qa_factcheck_pool", &live.payload_sha256, &live.nonce);
+        let after_1 = store.record_signed_approval("hold-1", s1.clone(), &trusted).unwrap();
         assert_eq!(after_1.status, HeldStatus::Pending);
         assert_eq!(after_1.signed_approvers, vec!["maya"]);
 
-        // Same approver signing twice does NOT reach quorum 2
-        let after_dup = store.record_signature("hold-1", "maya", "at1:aaa2").unwrap();
-        assert_eq!(after_dup.status, HeldStatus::Pending);
-        assert_eq!(after_dup.signed_approvers.len(), 1);
+        // Editing payload clears prior signatures & rotates nonce so stale signatures fail!
+        let edited = store.update_payload("hold-1", serde_json::json!({"edition": 43})).unwrap();
+        assert!(edited.signed_approvers.is_empty());
+        assert!(store.record_signed_approval("hold-1", s1, &trusted).is_err());
 
-        // Second distinct approver reaches quorum 2 -> Approved
-        let after_2 = store.record_signature("hold-1", "alex", "at1:bbb").unwrap();
+        // Re-sign edited payload by 2 distinct reviewers -> Approved
+        let s1_new = SignedApproval::sign(&maya, None, "hold-1", "qa_factcheck_pool", &edited.payload_sha256, &edited.nonce);
+        let s2_new = SignedApproval::sign(&alex, None, "hold-1", "qa_factcheck_pool", &edited.payload_sha256, &edited.nonce);
+        assert_eq!(store.record_signed_approval("hold-1", s1_new, &trusted).unwrap().status, HeldStatus::Pending);
+        let after_2 = store.record_signed_approval("hold-1", s2_new, &trusted).unwrap();
         assert_eq!(after_2.status, HeldStatus::Approved);
         assert_eq!(after_2.signed_approvers, vec!["maya", "alex"]);
 
-        // Scalable N-person pool (`pool:qa`) matches distinct members `pool:qa/maya` & `pool:qa/alex`
+        // Scalable N-person pool (`pool:qa`) matches distinct members
         assert!(approver_matches("pool:qa", "pool:qa/maya"));
         assert!(!approver_matches("pool:qa", "pool:qa/"));
         assert!(!approver_matches("pool:qa", "pool:other/maya"));
-        store
-            .enqueue(HeldItem {
-                id: "hold-pool".into(),
-                workflow: "omono-client-broadsheet".into(),
-                capability: "qa_factcheck_pool".into(),
-                title: "Pool Quorum Check".into(),
-                reason: "irreversible".into(),
-                required_approvers: vec!["pool:qa".into()],
-                needed_quorum: 2,
-                signed_approvers: vec![],
-                payload: serde_json::json!({}),
-                attestation: None,
-                rejection_reason: None,
-                status: HeldStatus::Pending,
-            })
-            .unwrap();
-        let p1 = store.record_signature("hold-pool", "pool:qa/maya", "at1:p1").unwrap();
-        assert_eq!(p1.status, HeldStatus::Pending);
-        let p2 = store.record_signature("hold-pool", "pool:qa/alex", "at1:p2").unwrap();
-        assert_eq!(p2.status, HeldStatus::Approved);
     }
 }

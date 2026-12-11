@@ -1,212 +1,187 @@
-# Air Rail
+# Air Rail (`airail`)
 
-**Drop-in trust boundaries, human-in-the-loop approvals, and macOS kernel fences for AI applications — with zero custom DSL.**
+**The unbypassable outer fortress for AI apps and agents: kernel sandboxing, blind secret injection, hard spend caps, human-in-the-loop approvals, and a tamper-proof AI audit log — with zero custom DSL.**
+
+---
 
 ## The Problem
 
-AI agents — both the ones *running* your product and the ones *writing* your code — will quietly take the path of least resistance around your guardrails: spending uncapped money, leaking private user context into external calls, or shipping irreversible output without a human ever seeing it. Catching every silent shortcut across dozens of PRs and background jobs doesn’t scale.
+AI agents — both the ones **running** your software and the ones **vibe-coding** it — create two incompatible risks on your computer and servers:
 
-## What Air Rail Solves
+1. **You can't trust runtime AI with your private life or production keys.**
+   A single coding agent (`claude`, `codex`, `agy`), open-web researcher, or prompt-injected webpage/email/PDF running inside your normal OS user boundary can silently read `~/.ssh`, `~/Documents`, browser cookies, Keychains, or the clipboard, burn \$400 in an infinite LLM loop, SSRF internal services, or publish/push/send irreversible output without a human ever seeing it.
+2. **You can't trust vibe-coded security checks that live *inside* the app.**
+   Compile-time linters catch accidental shortcuts in your own source code, but they give **0% protection** against runtime shell commands, prompt injection, compromised `npm`/`cargo`/`build.rs` dependencies, or vibe-coded micro-apps. If the running process still holds your API keys, open internet, and `$HOME` access, one slip walks right past every linter.
 
-Air Rail puts **one 25-line, Passkey-locked trust boundary** in front of every irreversible action, external call, and dollar spent — making it **physically impossible for code to widen permissions or bypass a human**, while giving 1 reviewer or an N-person team a clean Sidecar UI to inspect, edit, and cryptographically sign off before anything hits the real world.
-
-![Air Rail Sidecar Approvals UI](docs/assets/sidecar-ui.png)
+**The choice today is broken:** either hand over the keys and pray, or manually audit 100,000 lines of fast-moving AI code and lose all speed.
 
 ---
 
-## How Human-in-the-Loop ("Man in the Middle") Works
+## Why Air Rail (The Selling Point)
 
-When an AI workflow attempts a gated or irreversible action (publishing a broadsheet, sending an email, deploying code, or triggering a random audit), `Gate::execute` **pauses the action** instead of running it, enqueues a `HeldItem` into your `QueueStore` (Postgres in production, in-memory for local dev), and surfaces it in the Sidecar UI:
+Air Rail flips the trust model inside out. Instead of embedding guardrails *inside* the AI app you're vibe-coding, **`airail` is a tiny, frozen outer guardian process** that wraps the app from the outside:
+
+- **Move at vibe-code speed, audit 30 lines instead of 100,000:** Your entire blast radius (spend caps, allowed domains, forbidden paths, human sign-offs, and protected CI walls) lives in one human-readable, Ed25519-signed `trust.toml` enforced *outside* the app.
+- **"All AI calls go through `airail`" becomes a law of physics, not a coding convention:** The wrapped app and its agents **never possess your raw API or publish keys** and have **no raw outbound internet**. Every LLM call and external request must pass through `airail`'s local proxy — which injects keys blindly on the wire, enforces domain allowlists + DNS-pinning SSRF checks, caps micro-USD spend, and blocks cloud models in `local_only` rooms.
+- **Unbypassable human-in-the-loop:** Irreversible actions (publishing a broadsheet, pushing code, sending messages, spending money) pause until authorized humans cryptographically sign the **exact canonical payload hash** (preventing bait-and-switch). Permanent random audits (`stratified_audit_pct`) catch silent drift before users notice.
+- **Tamper-proof "Black-Box Flight Recorder" for free:** Every process spawn, LLM call, source fetch, dollar spent, secret injection, and blocked SSRF/domain attempt is automatically recorded in a **hash-chained JSONL audit ledger** outside the sandboxed process — giving you instant cost attribution, debugging, and verifiable provenance receipts.
+- **Zero-config ambient UX for end users:** Embedded directly as a Rust library (`AirailHost` in `airail-fence`) inside trusted outer hosts like `mothership-host`, `AirailHost::open_ambient()` auto-generates an operator key and seals private life on first launch in ~50ms — regular users never touch a terminal, a TOML file, or extra sidecar binaries, and unlisted-domain prompts appear right inside Mothership's own UI.
+
+---
+
+## How It Works (The Outer Fortress Architecture)
 
 ```text
-AI Workflow ──▶ Gate::execute() ──▶ HeldForHumanApproval ──▶ QueueStore (Postgres)
-                                                                    │
-                                                            Sidecar UI (HTTP)
-                                                   Inspect · Edit Copy · Reject · Sign
-                                                                    │
-Real World  ◀── Gate::execute(signed) ◀── HeldStatus::Approved (quorum reached + SHA-256 attestation)
+┌─────────────────────────────────────────────────────────────────────────┐
+│  OUTER FORTRESS: `airail run` (Tiny, Frozen, Human-Audited Rust Binary) │
+│                                                                         │
+│  The ONLY process holding:                                              │
+│   1. Ed25519-verified `trust.toml` / `trust.lock` (fail-closed ratchet) │
+│   2. Per-session Egress + Blind-Key LLM Proxy (DNS-pinning SSRF guard,  │
+│      domain allowlist, `Secret<T>` wire injection, response scrubbing,  │
+│      micro-USD budget ceiling, `local_only` cloud block)                │
+│   3. OS Kernel Fence (`sandbox-exec` Seatbelt on macOS / `bwrap` Linux) │
+│   4. Tamper-Evident Hash-Chained JSONL AI Audit Ledger                  │
+│   5. Authenticated Ed25519 Human Approval Medium (`airail-sidecar`)     │
+└───────────────────────────────────▲─────────────────────────────────────┘
+                                    │  Session Proxy Port ONLY
+                                    │  (Zero raw net · Zero raw keys · Zero $HOME secrets)
+┌───────────────────────────────────┴─────────────────────────────────────┐
+│  INNER VIBE-CODE ZONE (Zero Trust Required — Move at 100 mph)           │
+│                                                                         │
+│  • `mothershipd` + all coding agents (`claude`, `codex`, `agy`)         │
+│  • `omono-server`, Root Signal crawlers, disposable micro-apps          │
+│  • Untrusted MCP servers, `npm`/`cargo` builds, generated broadsheets   │
+│                                                                         │
+│  + Mechanical lints (`clippy.toml` + `protected_files`) for 2-second    │
+│    editor/CI feedback while vibe-coding.                                │
+└─────────────────────────────────────────────────────────────────────────┘
 ```
 
-### Scales to Any Number of Humans
-
-`trust.toml` supports three reviewer patterns out of the box — and deduplicates signers so one person can never satisfy `quorum >= 2` twice:
-
-| Pattern | `trust.toml` | Who Can Sign |
-|---|---|---|
-| **Single editor (1 person)** | `approvers = ["tim"]`, `quorum = 1` | Only `tim` |
-| **Named committee (K of M)** | `approvers = ["maya", "alex", "priya"]`, `quorum = 2` | Any 2 distinct named reviewers |
-| **Any N-person pool (40 or 400+)** | `approvers = ["pool:qa"]`, `quorum = 2` | Any 2 distinct members authenticated as `pool:qa/<member>` (e.g., `pool:qa/maya`, `pool:qa/alex`) — never list 400 usernames in `trust.toml` |
-| **Permanent random audit** | `stratified_audit_pct = 15` | Randomly holds 15% of routine calls for human spot-check; **silence never counts as approval** |
+### Key Guarantees Enforced Mechanically
+1. **Asymmetric Ed25519 `trust.lock` Ratchet (`airail-gate`):**
+   - Tightening `trust.toml` (lower budget, fewer domains, higher quorum, stricter `local_only`, more `protected_files`) auto-passes CI.
+   - **Any widening** — or editing any file sealed in `protected_files` (like `clippy.toml` or `check-walls.mjs`) — blocks CI and fails closed at startup until re-signed with the operator's `0600` Ed25519 private key stored outside all repos (`~/.config/airail/operator.key`, kernel-sealed from every sandbox).
+2. **Static Lethal Trifecta & Local-Only Proofs (`airail-gate`):**
+   - `TrustManifest::from_toml` statically rejects combining `untrusted_inbound = true` + `private_data = true` + unmediated outbound egress in a single cage.
+   - `local_only = true` mechanically forbids all external domains and cloud LLM proxy routes.
+   - `TrustManifest::narrow(&child)` enforces Russian-doll attenuation (`child <= parent`) so spawned sub-agents can never widen permissions.
+3. **Zero-Leak `Secret<T>` + Blind Wire Injection (`airail-gate` + `airail-fence`):**
+   - Raw API/OAuth/publish keys (`ANTHROPIC_API_KEY`, `OPENAI_API_KEY`, `GEMINI_API_KEY`, `OMONO_API_KEY`, `GITHUB_TOKEN`, etc.) are **stripped** from the child's environment.
+   - The child receives dummy handles (`ANTHROPIC_API_KEY=airail-blind-handle:anthropic`, `ANTHROPIC_BASE_URL=http://127.0.0.1:<port>/__airail/anthropic`). `airail` validates the domain, pins DNS (blocking private/loopback/metadata IPs & DNS rebinding), injects the real `Secret<T>` strictly on the TLS wire, and scrubs any echoed secret from the upstream response.
+4. **Payload-Bound Ed25519 Human Approvals (`airail-gate` + `airail-sidecar`):**
+   - Mutating sidecar endpoints require a CSPRNG `Authorization: Bearer` token + loopback `Origin` check (unauthenticated requests get `401 Unauthorized`).
+   - Every human approval is an Ed25519 signature over `(approver, item_id, capability, payload_sha256, nonce)` with replay-nonce protection. Editing a held draft clears prior signatures and rotates the nonce — making bait-and-switch impossible.
+5. **Live Kernel & Proxy Proof (`airail test-walls` / `AirailHost::test_walls()`):**
+   - Never trust sandbox config on faith. In ~200ms, `airail test-walls` executes **14 real live canary probes** inside macOS `sandbox-exec` + the live egress proxy + audit ledger (`control.rw_ok`, `.env` + `.ENV` case-insensitive APFS, `$HOME/.ssh`, `$HOME/Documents`, `/Volumes`, `$HOME/.config/airail`, `pbpaste`, raw `1.1.1.1`, `proxy.block(evil+ssrf)`, `proxy.auth_required`, `net.dns_exfil`, `audit.hash_chain`, `fs.persist(hooks+agents)`, and `fs.nuclear(rm_outside_rw)`).
 
 ---
 
-## End-to-End Example (TOML + Rust + Sidecar)
+## Use Cases
 
-### 1. Define Your Trust Contract (`trust.toml`)
+### 1. Mothership — Ambient Personal OS & Multi-Agent Coding Cockpit
+- **Direct Rust library in `mothership-host` (zero extra daemons):** `mothership-host` (the outer desktop/local control plane, which runs zero AI) embeds `airail-gate` + `airail-fence` (`AirailHost::open_ambient()`) directly in-process, fencing `mothershipd` and every local Hub via `airail.spawn_fenced(...)`.
+- **Consistent in-app domain confirmation:** When an agent tries to reach an unlisted public website, `AirailHost::on_domain_hold` pushes instantly over host-authenticated SSE (`/host/airail/holds/stream`) to Mothership's own confirmation modal (*Deny / Allow Once / Allow for Session*) — zero jarring OS AppleScript popups and zero polling.
+- **Private life sealed by default:** Users run autonomous `claude`, `codex`, and `agy` sessions across their repos while `~/.ssh`, `~/Documents`, `~/Desktop`, `~/Downloads`, `~/Pictures`, Keychains, Mail, Messages, Safari/Chrome profiles, `/Volumes`, `.env`, `*.key`, `*.kdbx`, `.git/hooks`, `LaunchAgents`, clipboard, and screen capture are kernel-denied.
+- **Local-only private rooms:** Personal finance, tax, or health rooms set `local_only = true`, making cloud model exfiltration mechanically impossible.
 
-```toml
-# trust.toml — strict schema (`deny_unknown_fields`), <= 40 lines, zero expressions
-version = 1
-workflow = "omono-client-broadsheet"
-max_budget_micro_usd = 750000      # $0.75 metered ceiling per run
-stratified_audit_pct = 15          # permanent 15% random human audit
-allowed_declassify_sites = 1       # exact count of Private<T> -> Public<T> exits
+### 2. Omono — "Inverse Web" Broadsheets & Behind-the-Curtain Editorial Sign-Off
+- **Universal zero-bloat `airail-gate` crate:** Omono imports `airail-gate` directly (zero OS sandbox or TLS bloat) for `Gate`, `ExternalMeter::delegated(...)` (plugging straight into Postgres ledgers), payload-hashed Ed25519 `SignedApproval` quorums, DNS-pinning `ssrf`, and the hash-chained `AuditLedger`.
+- **Two-cage prompt-injection immunity:**
+  - *Cage 1 (`omono-scout`):* Zero `$HOME`/Vault access, network pinned strictly to `api.dev.omono.io` via `airail` proxy (blind OAuth token swap + `$` cap).
+  - *Cage 2 (`broadsheet-render`):* **100% offline (`allow_domains = []`)**, renders local Dotwork/HTML broadsheets and disposable decision micro-sites with zero trackers or outbound phone-home.
+- **Tim's Curtain & N-person QA pools:** `omono-server` holds zero production publish keys. Only `airail` holds the publish credential and releases it after Tim (`quorum = 1`) or 2 distinct reviewers from `pool:qa` (`quorum = 2`) sign the exact broadsheet SHA-256 hash.
+- **Verifiable epistemic receipts:** Every model call, fetched source, cost, and human edit is recorded in the hash-chained audit log outside Omono.
 
-# Optional: seal your repo's existing wall scripts into trust.lock too
-protected_files = [
-  "blocks.toml",
-  "scripts/check-blocks.py",
-]
+### 3. Root Signal — Civic Intelligence & Guard-File Sealing
+- **Open-web crawler protection:** Root Signal imports `airail-gate` for DNS-pinning `ssrf` checks, hash-chained `AuditLedger` provenance, and CI `protected_files` sealing — and can run crawlers inside `airail run` so poisoned pages can never hit internal infrastructure (`169.254.169.254`, `127.0.0.1`, RFC1918) or steal DB/LLM keys.
+- **Unbreakable architectural walls:** Sealing `modules/ci/organ-edges.toml`, `organ-status.toml`, and `modules/dev/xtask` into `trust.lock` ensures vibe-coding agents can never silently loosen a repo boundary check to make a PR pass.
+- **High-stakes civic alerts & drift audits:** Sensitive public briefings pause for editor quorum; routine minute-loop investigations get permanent `stratified_audit_pct` spot checks + provable provenance logs.
 
-[capabilities.rootsignal_fetch]
-egress_label = "public"            # rejects Private<T> at Rust compile time
-irreversible = false
-approvers = []
-max_call_micro_usd = 250000
+### 4. Standalone CLI Agents & Disposable Vibe-Coded Micro-Apps
+- Run `airail run --trust claude.trust.toml -- claude` from any terminal for the exact same kernel fence, blind key injection, `$` ceiling, and hash-chained audit receipt.
+- Spin up a 30-second vibe-coded web scraper, comparison dashboard, or personal tool inside `airail run` and execute it immediately with zero fear of leaked keys or hidden exfiltration.
 
-[capabilities.qa_factcheck_pool]
-egress_label = "workspace"
-irreversible = false
-approvers = ["pool:qa"]            # any 2 distinct reviewers from a 40-person QA pool
-quorum = 2
-channels = ["sidecar:qa-queue"]
-ttl = "24h"
-max_call_micro_usd = 0
+---
 
-[capabilities.omono_publish_broadsheet]
-egress_label = "public"
-irreversible = true                # requires Tim's sign-off before hitting the client
-approvers = ["tim"]
-quorum = 1
-channels = ["sidecar:curtain", "sms:after-15m"]
-ttl = "72h"
-on_stale = "merge_preserving_locks"
-max_call_micro_usd = 0
-```
+## Concrete Examples
 
-Sign `trust.lock` once (set `AIRAIL_OPERATOR_KEY` in CI / Passkey KMS):
+### Example 1 — Zero-Config Ambient Protection (1 Command, Zero Setup)
 
 ```sh
-RUSTC_WRAPPER='' cargo build --release -p airail-cli
-./target/release/airail sign trust.toml --root . --signer craig
+# First run auto-generates ~/.config/airail/operator.key (0600) and signs
+# ~/.config/airail/mothership.ambient.trust.toml + .lock automatically:
+airail run --ambient -- claude
 ```
 
-- **Tightening** `trust.toml` (lower budget, higher quorum, more protected files) auto-passes CI.
-- **Any widening** (higher budget, removing `tim`, lowering `quorum`, editing a `protected_files` script) **blocks both CI and host startup** until re-signed.
+### Example 2 — Explicit Ed25519-Signed Outer Fortress (`trust.toml`)
 
-### 2. Wire `airail-gate` & `airail-sidecar` in Rust
+**1. Generate your operator keypair once (saved `0600` outside all repos):**
+```sh
+airail keygen --signer craig
+# Prints: operator_pubkeys = ["ed25519:..."]
+```
 
-Add to `Cargo.toml`:
-
+**2. Define a 30-line `trust.toml`:**
 ```toml
-[dependencies]
-airail-gate    = { git = "https://github.com/fourthplaces/airail" }
-airail-sidecar = { git = "https://github.com/fourthplaces/airail" }
-# Optional — macOS kernel sandbox (Mothership / shell-capable agents only):
-# airail-fence = { git = "https://github.com/fourthplaces/airail" }
+version = 1
+workflow = "mothership-outer-fortress"
+max_budget_micro_usd = 5000000      # $5.00 hard metered ceiling per run
+stratified_audit_pct = 10           # 10% permanent random human audit
+allowed_declassify_sites = 0
+operator_pubkeys = ["ed25519:<your-pubkey-from-keygen>"]
+
+# Seal mechanical walls so vibe-coding agents cannot weaken them
+protected_files = [
+  "scripts/check-walls.mjs",
+  "crates/mothership-core/clippy.toml",
+]
+
+[capabilities.workspace_edit]
+egress_label = "workspace"
+irreversible = false
+approvers = []
+max_call_micro_usd = 1000000
+
+[capabilities.git_push_or_deploy]
+egress_label = "public"
+irreversible = true                 # requires signed human approval over exact payload hash
+approvers = ["craig"]
+quorum = 1
+channels = ["sidecar:curtain"]
+max_call_micro_usd = 0
+
+[fence]
+fail_closed = true
+rw_paths = ["."]
+hide_globs = [".env", ".env.*", "*.key", "*.pem", "*.kdbx"]
+forbid_paths = ["$HOME/.ssh", "$HOME/Documents", "$HOME/Library/Keychains", "/Volumes"]
+allow_domains = ["api.anthropic.com", "api.github.com", "crates.io"]
+deny_desktop = ["clipboard", "screen_capture", "accessibility"]
 ```
 
-**Pure workflow crate** — compile-time privacy taint (`Private<T>` has no `Serialize`, `Display`, or `Debug`):
+**3. Sign, prove the walls live, run inside the fortress, and verify the AI audit log:**
+```sh
+# Sign trust.lock (sealing trust.toml + all protected_files)
+airail sign trust.toml --root .
 
-```rust
-use airail_gate::{declassify, Private, Public};
+# Prove all 10 live macOS kernel + egress proxy + audit hash-chain walls (~110ms)
+airail test-walls trust.toml
 
-pub struct JournalNote { pub user_email: String, pub topic: String }
+# Run any app/agent with raw API keys stripped and blind-injected on the wire
+airail run --trust trust.toml --audit-log ./session.jsonl -- claude
 
-// Passing `Private<JournalNote>` straight to a `Public<String>` egress handle fails `cargo check`!
-// `scripts/check-trust-walls.mjs` counts `declassify(` sites against `allowed_declassify_sites`.
-pub fn public_query(note: Private<JournalNote>) -> Public<String> {
-    declassify("strip personal fields; emit topic only", note, |n| n.topic)
-}
+# Cryptographically verify the tamper-evident AI audit ledger
+airail verify-audit ./session.jsonl
 ```
 
-**Host crate** — fail-closed startup, pausing for humans, serving the Sidecar, and resuming once quorum is met:
+### Example 3 — Guard-Only Lockfile (Root Signal / Omono CI Walls)
 
-```rust
-use std::sync::Arc;
-use airail_gate::{
-    EffectRequest, ExternalMeter, Gate, GateOutcome, HeldItem, HeldStatus,
-    InMemoryQueueStore, QueueStore,
-};
-
-fn run_publish_pipeline(
-    toml_src: &str,
-    lock_src: &str,
-    operator_key: &str,
-    store: Arc<dyn QueueStore>, // swap `InMemoryQueueStore` for your Postgres `QueueStore`
-) -> Result<(), String> {
-    // 1. Fail-closed boot: refuses to start if `trust.toml` widened beyond signed `trust.lock`.
-    //    Use `Gate::open_fail_closed(...)` for built-in LocalMeter, OR delegate spend to
-    //    `fourthplaces/shared::budget::PgLedger` so you never maintain two ledgers:
-    let mut gate = Gate::open_fail_closed_with_meter(
-        toml_src,
-        lock_src,
-        Some(operator_key),
-        Box::new(ExternalMeter::delegated("budget::PgLedger")),
-    )?;
-
-    // 2. Attempt an irreversible publish — Gate holds it until Tim signs:
-    let req = EffectRequest {
-        capability: "omono_publish_broadsheet".into(),
-        metered_micro_usd: 0,
-        approvers_signed: vec![],
-    };
-
-    match gate.execute(&req, /* audit_roll_0_to_99 = */ 42) {
-        GateOutcome::HeldForHumanApproval { capability, required_approvers, needed_quorum } => {
-            store.enqueue(HeldItem {
-                id: "hold-broadsheet-01".into(),
-                workflow: gate.manifest().workflow.clone(),
-                capability,
-                title: "Minneapolis Relief Rollup".into(),
-                reason: "irreversible".into(),
-                required_approvers,
-                needed_quorum,
-                signed_approvers: vec![],
-                payload: serde_json::json!({
-                    "headline": "Neighborhood mutual aid networks open four weekend grocery hubs",
-                    "summary": "Community kitchens expanded weekday pickup hours following Friday's storm.",
-                    "meta": "31 sources · 24 independent · $0.42 metered",
-                    "sources": ["Southside Mutual Aid — Saturday 9 AM–1 PM schedule"]
-                }),
-                attestation: None,
-                rejection_reason: None,
-                status: HeldStatus::Pending,
-            })?;
-        }
-        GateOutcome::HeldForStratifiedAudit { .. } => {
-            // Enqueue for permanent random spot check (silence never approves)
-        }
-        GateOutcome::Executed { .. } => { /* publish immediately */ }
-        GateOutcome::Denied(reason) => return Err(reason),
-    }
-
-    // 3. Serve the Sidecar UI (or embed `/api/queue`, `/api/queue/edit`, `/api/queue/approve`, `/api/queue/reject`):
-    // airail_sidecar::serve_with_store("trust.toml".into(), toml_src.into(), gate.manifest().clone(), store.clone(), 4180)?;
-
-    // 4. Later (minutes or days later, after reviewers sign in the Sidecar):
-    if let Some(item) = store.get("hold-broadsheet-01")? {
-        if item.status == HeldStatus::Approved {
-            let resumed = EffectRequest {
-                capability: item.capability,
-                metered_micro_usd: 0,
-                approvers_signed: item.signed_approvers, // e.g., ["tim"] or ["pool:qa/maya", "pool:qa/alex"]
-            };
-            assert!(matches!(gate.execute(&resumed, 42), GateOutcome::Executed { .. }));
-            // Safe to publish `item.payload` (including any edits Tim made behind the curtain)!
-        }
-    }
-    Ok(())
-}
-```
-
-### 3. Guard-Only Lockfile (For Repos That Already Have Their Own Walls)
-
-If a repo already has architectural walls (like Root Signal's `modules/ci/` + `dev/xtask/` or Omono's `blocks.toml`), omit `capabilities` and `max_budget_micro_usd` (fail-closed defaults: `$0` budget, `0` capabilities) and seal your guard files in 7 lines:
-
+If a repo already has architectural wall scripts and just wants to stop coding agents from weakening them:
 ```toml
 version = 1
 workflow = "rootsignal-guards"
+operator_pubkeys = ["ed25519:<your-pubkey>"]
 protected_files = [
   "modules/ci/organ-edges.toml",
   "modules/ci/organ-status.toml",
@@ -214,71 +189,109 @@ protected_files = [
 ]
 ```
 
-Then run in CI (and lock `trust.toml`, `trust.lock`, and CI workflows in `.github/CODEOWNERS`):
+### Example 4 — Local-Only Private Room (Taxes / Medical / Vault)
 
-```sh
-./target/release/airail check trust.toml --root .
+```toml
+version = 1
+workflow = "private-finances"
+local_only = true                   # mechanically blocks ALL external domains & cloud LLMs
+private_data = true
+operator_pubkeys = ["ed25519:<your-pubkey>"]
 
-# Plus ambient-authority check for pure Sans-I/O workflow crates:
-node scripts/check-trust-walls.mjs \
-  --workflow crates/my-workflow \
-  --trust trust.toml \
-  --lock trust.lock \
-  --bin ./target/release/airail
+[fence]
+fail_closed = true
+rw_paths = ["./finances-2026"]
+hide_globs = ["*.key", "*.kdbx"]
+forbid_paths = ["$HOME/.ssh", "$HOME/Library/Keychains", "/Volumes"]
+allow_domains = []
+deny_desktop = ["clipboard", "screen_capture", "accessibility"]
 ```
 
----
+### Example 5 — Human-in-the-Loop Approvals (`airail-gate` + `airail-sidecar`)
 
-## Workspace Crates & Adoption Matrix
+![Air Rail Sidecar Approvals UI](docs/assets/sidecar-ui.png)
 
-| Crate | Purpose |
-|---|---|
-| [`airail-gate`](crates/airail-gate) | `TrustManifest`, `trust.lock` ratchet + `protected_files` sealing, `Private<T>`/`Public<T>`/`declassify()`, `Gate` + pluggable `Meter` (`LocalMeter` / `ExternalMeter`), `pool:*` / `role:*` quorum matching, pluggable `QueueStore`, calibrated `bar` checks |
-| [`airail-sidecar`](crates/airail-sidecar) | Minimal 2-pane Approvals Sidecar UI backed by `QueueStore` (`/api/queue`, `/api/queue/edit`, `/api/queue/approve`, `/api/queue/reject`) + on-demand `Contract` modal |
-| [`airail-fence`](crates/airail-fence) | Optional macOS `sandbox-exec` (Seatbelt) profile compiler & 7-probe live kernel canary verifier driven by `[fence]` in `trust.toml` |
-| [`airail-cli`](crates/airail-cli) | `airail check \| sign \| test-walls \| audit \| dev` |
+```sh
+# Launch the authenticated Sidecar UI (prints one-time Bearer token URL):
+airail dev examples/omono-curtain.trust.toml --port 4180
+```
 
-| Repo | What You Drop In | What Stays Native |
-|---|---|---|
-| **Root Signal** | 7-line `trust.toml` (`protected_files` over `modules/ci/` + `modules/dev/xtask/`) + signed `trust.lock` | `organ-edges.toml`, `xtask`, `fourthplaces/shared::budget` |
-| **Omono** | `trust.lock` over `blocks.toml` / `check-blocks.py` / `is_query_safe.json` + `airail-sidecar` (Postgres `QueueStore`) + `ExternalMeter::delegated("budget::PgLedger")` | `blocks.toml`, `budget::PgLedger`, `ScreenedWords`, `VerifiedQuote`, `briefs_synth.rs` |
-| **Unplug** | Full `airail-gate` (`LocalMeter` + `Private<T>` + `airail_gate::bar`) + `airail-sidecar` on `space-host` publish | Existing `library` / `shape` / `renderer` pipeline |
-| **Mothership** | Full `airail-gate` + `airail-sidecar` + `airail-fence` (`[fence]` macOS Seatbelt kernel walls) | Host runtime |
+In Rust, `Gate::execute` verifies real Ed25519 `SignedApproval` signatures against the exact canonical `payload_sha256` and rejects replayed nonces or bait-and-switch payload edits:
+
+```rust
+use airail_gate::{
+    canonical_payload_sha256, EffectRequest, Gate, GateOutcome,
+    OperatorKeypair, SignedApproval,
+};
+
+let op = OperatorKeypair::generate("craig")?;
+let tim = OperatorKeypair::generate("tim")?;
+let trusted = vec![op.pubkey(), tim.pubkey()];
+
+let mut gate = Gate::open_fail_closed(toml_src, lock_src, &trusted)?;
+let payload = serde_json::json!({ "headline": "Verified Civic Brief" });
+let payload_sha256 = canonical_payload_sha256(&payload);
+
+// 1. Unsigned irreversible call pauses for Tim:
+let held = EffectRequest {
+    capability: "omono_publish_broadsheet".into(),
+    metered_micro_usd: 0,
+    payload_sha256: payload_sha256.clone(),
+    approvals: vec![],
+};
+assert!(matches!(gate.execute(&held, 42), GateOutcome::HeldForHumanApproval { .. }));
+
+// 2. Tim signs the exact payload hash + nonce with Ed25519:
+let approval = SignedApproval::sign(
+    &tim, None, "hold-01", "omono_publish_broadsheet", &payload_sha256, "nonce-01"
+);
+let signed_req = EffectRequest { approvals: vec![approval], ..held };
+assert!(matches!(gate.execute(&signed_req, 42), GateOutcome::Executed { .. }));
+```
 
 ---
 
 ## CLI Reference (`airail`)
 
 | Command | What It Does | Exit Codes |
-|---|---|---|
-| `airail check <trust.toml> [--lock <file>] [--root <dir>]` | Validates `trust.toml`, verifies `trust.lock` + all `protected_files` SHA-256 hashes, prints plain-English `trust diff` | `0` unchanged/tightened · `3` widened or protected file modified · `4` tampered lock |
-| `airail sign <trust.toml> [--lock <file>] [--root <dir>] [--signer name]` | Signs and writes tamper-checked `trust.lock` (sealing all `protected_files`) | `0` signed |
-| `airail test-walls <trust.toml>` | Compiles `[fence]` to macOS Seatbelt `.sb` and runs **7 live kernel canary probes** (`control.rw_ok`, `.env`, `$HOME/.ssh`, `$HOME/Documents`, `/Volumes`, `pbpaste`, `1.1.1.1`) | `0` all walls verified · `1` breach |
-| `airail audit <dir>` | Runs calibrated `airail_gate::bar` checks over historical `*.pages.json` broadsheets | `0` audit printed |
-| `airail dev <trust.toml> [--port 4180]` | Launches the live Sidecar UI (`http://127.0.0.1:4180`) + `/api/queue/*` endpoints | runs HTTP server |
+| --- | --- | --- |
+| `airail ensure-ready [--trust f] [--key-file k]` | Zero-config first-boot setup (auto-generates `0600` Ed25519 key + signed ambient `trust.toml`) | `0` ready |
+| `airail keygen [--signer name] [--key-file path]` | Generates Ed25519 operator keypair (`0600`, stored outside repos) | `0` created |
+| `airail sign <trust.toml> [--lock f] [--root d] [--key-file k]` | Signs Ed25519 `trust.lock` (sealing manifest + all `protected_files` SHA-256 hashes) | `0` signed |
+| `airail check <trust.toml> [--lock f] [--root d] [--pubkey k]` | Fail-closed Ed25519 lock verification, plain-English Trust Diff & `protected_files` check | `0` ok/narrowed · `3` widened/modified · `4` unsigned/tampered |
+| `airail run --trust <f> \| --ambient [--audit-log f] -- <cmd>` | Launches `<cmd>` inside Outer Fortress (Seatbelt/bwrap + DNS-pinning Egress/LLM Proxy + blind keys + Audit Ledger) | child exit code |
+| `airail test-walls <trust.toml>` | Runs **10 live macOS kernel + egress proxy + audit hash-chain probes** | `0` all 10 verified · `1` breach |
+| `airail verify-audit <audit.jsonl>` | Cryptographically verifies hash chain of an AI/egress audit log | `0` intact · `4` tampered |
+| `airail dev <trust.toml> [--port 4180]` | Launches authenticated Ed25519 Approvals Sidecar UI (`401` on unauthenticated mutations) | runs HTTP server |
+| `airail audit <dir>` | Runs calibrated `airail_gate::bar` checks over `*.pages.json` broadsheets | `0` audit printed |
 
 ---
 
-## Try It Locally
+## Workspace Crates
+
+| Crate | Purpose |
+| --- | --- |
+| [`crates/airail-gate`](crates/airail-gate) | Ed25519 signing (`OperatorKeypair` / `OperatorPubkey`), `Secret<T>`, `Private<T>` / `Public<T>` / `declassify()`, `TrustManifest` + Lethal Trifecta + `narrow()`, `trust.lock` ratchet + `protected_files`, payload-bound `SignedApproval` + `Gate` + `Meter` + `QueueStore`, calibrated `bar` |
+| [`crates/airail-fence`](crates/airail-fence) | Outer Fortress OS kernel fence (`sandbox-exec` Seatbelt / Linux `bwrap`), DNS-pinning SSRF firewall (`ssrf.rs`), per-session Egress & Blind-Key LLM Proxy (`proxy.rs`), hash-chained JSONL Audit Ledger (`audit.rs`), `run_fenced_command`, and 10-probe live canary (`run_live_wall_tests`) |
+| [`crates/airail-sidecar`](crates/airail-sidecar) | Authenticated 2-pane Human-in-the-Loop Approvals UI (CSPRNG Bearer auth, loopback Origin check, Ed25519 payload-bound approval signing) |
+| [`crates/airail-cli`](crates/airail-cli) | `airail ensure-ready \| keygen \| sign \| check \| run \| test-walls \| verify-audit \| dev \| audit` |
+
+---
+
+## Build & Verify Locally
 
 ```sh
-# 1. Run all unit tests
+# 1. Run full workspace test suite (12 unit tests across gate, fence, proxy, SSRF, audit chain, sidecar)
 RUSTC_WRAPPER='' cargo test --workspace
 
-# 2. Check signed trust contracts (including protected_files guard lock)
-RUSTC_WRAPPER='' cargo run -p airail-cli -- check examples/repo-guards.trust.toml --root .
-RUSTC_WRAPPER='' cargo run -p airail-cli -- check examples/omono-curtain.trust.toml
+# 2. Build optimized release binary
+RUSTC_WRAPPER='' cargo build --release -p airail-cli
 
-# 3. Run 7 live macOS kernel sandbox probes (Mothership)
-RUSTC_WRAPPER='' cargo run -p airail-cli -- test-walls examples/mothership.trust.toml
-
-# 4. Launch the clean Approvals Sidecar UI at http://127.0.0.1:4180
-RUSTC_WRAPPER='' cargo run -p airail-cli -- dev examples/omono-curtain.trust.toml --port 4180
+# 3. Run 10 live macOS kernel + egress proxy + audit chain probes
+./target/release/airail test-walls examples/mothership.trust.toml
 ```
 
-### Included Examples
-
-- [`examples/omono-curtain.trust.toml`](examples/omono-curtain.trust.toml) — Single editor (`tim`, `quorum = 1`) + scalable N-person QA pool (`pool:qa`, `quorum = 2`) + 15% stratified audit.
-- [`examples/repo-guards.trust.toml`](examples/repo-guards.trust.toml) — 7-line guard-only lockfile sealing `protected_files` against coding-agent tampering.
-- [`examples/unplug-publish.trust.toml`](examples/unplug-publish.trust.toml) — Unplug broadsheet publish (`Private<T>` journal isolation, `allowed_declassify_sites = 1`, `$2.50` metered ceiling).
-- [`examples/mothership.trust.toml`](examples/mothership.trust.toml) — Mothership autonomous agent with `[fence]` macOS Seatbelt kernel walls.
+### Related Design & Historical Docs
+- [`docs/airail-use-cases-and-kernel.md`](docs/airail-use-cases-and-kernel.md) — 30 use cases across creative, engineering, personal OS, commerce, civic journalism, hardware, and regulated workflows.
+- [`docs/airail-adversarial-audit.md`](docs/airail-adversarial-audit.md) — Red-team findings that drove moving from a custom `.rail` DSL to the smaller, fail-closed `trust.toml` + Outer Fortress model.
+- [`docs/airail-architecture.md`](docs/airail-architecture.md) & [`docs/airail-homework.md`](docs/airail-homework.md) — Original v1/v2 design homework and `.rail` exploration.

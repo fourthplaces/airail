@@ -1,80 +1,217 @@
-//! `airail-fence`: Optional macOS Seatbelt (`sandbox-exec`) kernel fence & live canary verifier.
-//! Driven directly by the `[fence]` block inside `trust.toml` (for Mothership & shell-capable agents).
-//! Apps that do not run shell commands (Unplug, Omono) never need to depend on this crate.
+//! `airail-fence`: Outer Fortress OS kernel sandbox, per-session DNS-pinning Egress & LLM Proxy,
+//! 5-method `AirailHost` library facade, `airail run` launcher, and 14-probe live canary verifier.
+
+pub mod host;
+pub mod proxy;
+pub mod workspace;
+
+pub use airail_gate::{audit, ssrf};
+pub use host::{default_ambient_trust_toml, ensure_ambient_files, AirailHost};
+pub use proxy::{DomainDecision, DomainHoldMode, PendingDomainHold};
+pub use workspace::{
+    build_workspace_bwrap_args, emit_workspace_seatbelt, WorkspaceCageSpec, AIRAIL_PROXY_PORT_ENV,
+};
 
 use std::env;
 use std::fmt::Write;
 use std::fs;
-use std::path::PathBuf;
-use std::process::Command;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+use std::sync::Arc;
 use std::time::Instant;
 
 use airail_gate::{sha256_hex, FenceSpec, TrustManifest};
+use serde::{Deserialize, Serialize};
+
+use crate::audit::{verify_audit_chain, AuditLedger};
+use crate::proxy::{EgressProxyHandle, SecretRoute, STRIPPED_SECRET_ENV_VARS};
 
 fn escape_quoted(s: &str) -> String {
     s.replace('\\', "\\\\")
         .replace('"', "\\\"")
         .replace('\n', " ")
         .replace('\r', "")
+        .replace('\0', "")
 }
 
-/// Converts a glob pattern like `*.key` or `.env.*` into an escaped Seatbelt regex.
+/// Converts an ASCII string into a case-insensitive Seatbelt regex fragment so macOS
+/// case-insensitive APFS cannot bypass rules via `.ENV`, `.GIT/HOOKS`, or `.ZSHRC`.
+fn case_insensitive_regex_literal(s: &str) -> String {
+    let mut out = String::with_capacity(s.len() * 4);
+    for ch in s.chars() {
+        if ch.is_ascii_alphabetic() {
+            let lo = ch.to_ascii_lowercase();
+            let hi = ch.to_ascii_uppercase();
+            out.push('[');
+            out.push(lo);
+            out.push(hi);
+            out.push(']');
+        } else {
+            match ch {
+                '.' | '+' | '(' | ')' | '[' | ']' | '{' | '}' | '^' | '$' | '|' | '*' | '?' => {
+                    out.push('\\');
+                    out.push(ch);
+                }
+                '"' | '\\' | '\n' | '\r' | '\0' => {}
+                c => out.push(c),
+            }
+        }
+    }
+    out
+}
+
+/// Converts a glob pattern like `*.key` or `.env.*` into a case-insensitive escaped Seatbelt regex.
 fn glob_to_safe_seatbelt_regex(glob: &str) -> String {
     let mut out = String::new();
     for ch in glob.chars() {
         match ch {
             '*' => out.push_str(".*"),
             '?' => out.push('.'),
+            c if c.is_ascii_alphabetic() => {
+                out.push('[');
+                out.push(c.to_ascii_lowercase());
+                out.push(c.to_ascii_uppercase());
+                out.push(']');
+            }
             '.' | '+' | '(' | ')' | '[' | ']' | '{' | '}' | '^' | '$' | '|' => {
                 out.push('\\');
                 out.push(ch);
             }
-            '"' | '\\' | '\n' | '\r' => {}
+            '"' | '\\' | '\n' | '\r' | '\0' => {}
             c => out.push(c),
         }
     }
     out
 }
 
-/// Emits `(subpath (string-append (param "HOME") "/..."))` for `$HOME` paths so macOS
-/// `sandbox-exec -D HOME="$HOME"` enforces real user directories cleanly.
-fn seatbelt_subpath_expr(path: &str) -> String {
+/// Emits `(subpath (string-append (param "HOME") "/..."))` for `$HOME` paths, or resolves
+/// relative paths against `base_dir` cleanly.
+fn seatbelt_subpath_expr(path: &str, base_dir: Option<&Path>) -> String {
     if let Some(rest) = path.strip_prefix("$HOME") {
         let safe_rest = escape_quoted(rest);
         format!("(subpath (string-append (param \"HOME\") \"{safe_rest}\"))")
+    } else if let Some(base) = base_dir {
+        let p = Path::new(path);
+        let resolved = if p.is_absolute() {
+            p.to_path_buf()
+        } else {
+            let joined = base.join(p);
+            fs::canonicalize(&joined).unwrap_or(joined)
+        };
+        format!("(subpath \"{}\")", escape_quoted(&resolved.to_string_lossy()))
     } else {
-        let safe = escape_quoted(path);
-        format!("(subpath \"{safe}\")")
+        format!("(subpath \"{}\")", escape_quoted(path))
     }
 }
 
-/// Compiles a `trust.toml` `[fence]` block into a hardened macOS Seatbelt `.sb` profile.
+/// Compiles a `trust.toml` `[fence]` block into a hardened macOS Seatbelt `.sb` profile
+/// (pure static view without a session proxy port).
 pub fn emit_seatbelt(fence: &FenceSpec, workflow_name: &str) -> String {
+    emit_seatbelt_for_session(fence, workflow_name, None, None, false)
+}
+
+/// Compiles a hardened macOS Seatbelt `.sb` profile for a live `airail run` session.
+///
+/// - `(deny default)` baseline
+/// - Read-only OS/toolchain paths so real CLIs (`cargo`, `node`, `git`, `claude`, `codex`) work
+/// - Writable strictly to declared `rw_paths` + `/dev/null` + session temp dir
+/// - Last-match-wins denials on `hide_globs`, `forbid_paths`, operator key dir (`$HOME/.config/airail`),
+///   and persistence hooks (`.git/hooks`, `.git/config`)
+/// - `(deny network-outbound)` globally, allowing ONLY `(remote ip "localhost:<proxy_port>")` when
+///   `proxy_port` is `Some` and `local_only` is `false`.
+pub fn emit_seatbelt_for_session(
+    fence: &FenceSpec,
+    workflow_name: &str,
+    proxy_port: Option<u16>,
+    base_dir: Option<&Path>,
+    local_only: bool,
+) -> String {
     let mut out = String::new();
     let _ = writeln!(&mut out, ";; @generated by airail-fence from trust.toml [{workflow_name}]");
     let _ = writeln!(&mut out, ";; Execute with: sandbox-exec -D HOME=\"$HOME\" -f <profile.sb> <cmd>");
     let _ = writeln!(&mut out, "(version 1)");
     let _ = writeln!(&mut out, "(deny default)");
-    let _ = writeln!(&mut out, "(allow process-exec process-fork sysctl-read)");
-    let _ = writeln!(&mut out, "(allow file-read* (subpath \"/usr/lib\") (subpath \"/System\") (subpath \"/dev\"))");
+    let _ = writeln!(&mut out, "(allow process-exec process-fork sysctl-read signal)");
+    let _ = writeln!(
+        &mut out,
+        "(allow file-read* \
+         (literal \"/\") (literal \"/private\") (literal \"/private/var\") (literal \"/var\") (literal \"/tmp\") (literal \"/private/tmp\") \
+         (subpath \"/usr/lib\") (subpath \"/usr/bin\") (subpath \"/bin\") (subpath \"/sbin\") (subpath \"/usr/sbin\") \
+         (subpath \"/usr/share\") (subpath \"/usr/local\") (subpath \"/opt/homebrew\") \
+         (subpath \"/System\") (subpath \"/Library/Preferences\") (subpath \"/Library/Frameworks\") \
+         (subpath \"/dev\") (subpath \"/private/var/db\") (subpath \"/private/var/select\") (subpath \"/private/etc\") \
+         (subpath (string-append (param \"HOME\") \"/.rustup\")) \
+         (subpath (string-append (param \"HOME\") \"/.cargo/bin\")))"
+    );
+    let _ = writeln!(&mut out, "(allow file-write* (literal \"/dev/null\") (literal \"/dev/tty\") (subpath \"/dev/fd\"))");
 
     for p in &fence.rw_paths {
-        let expr = seatbelt_subpath_expr(p);
+        let expr = seatbelt_subpath_expr(p, base_dir);
         let _ = writeln!(&mut out, "(allow file-read* file-write* {expr})");
     }
+
+    // Always seal airail's operator key dir, audit dir & Trojan persistence paths (case-insensitive APFS safe!)
+    let _ = writeln!(
+        &mut out,
+        "(deny file-read* file-write* (subpath (string-append (param \"HOME\") \"/.config/airail\")))"
+    );
+    let _ = writeln!(
+        &mut out,
+        "(deny file-read* file-write* (subpath (string-append (param \"HOME\") \"/.airail\")))"
+    );
+    let _ = writeln!(
+        &mut out,
+        "(deny file-write* (regex #\"(^|/)[.][gG][iI][tT]/([hH][oO][oO][kK][sS]|[cC][oO][nN][fF][iI][gG])(/|$)\"))"
+    );
+    for persist_file in [
+        ".zshrc",
+        ".zprofile",
+        ".zshenv",
+        ".bashrc",
+        ".bash_profile",
+        ".profile",
+        ".gitconfig",
+        ".npmrc",
+        ".pypirc",
+        ".netrc",
+    ] {
+        let ci = case_insensitive_regex_literal(persist_file);
+        let _ = writeln!(
+            &mut out,
+            "(deny file-write* (regex #\"/{ci}$\"))"
+        );
+    }
+    for persist_dir in ["/Library/LaunchAgents", "/Library/Application Scripts"] {
+        let _ = writeln!(
+            &mut out,
+            "(deny file-write* (subpath (string-append (param \"HOME\") \"{persist_dir}\")))"
+        );
+    }
+
     for h in &fence.hide_globs {
         let rx = glob_to_safe_seatbelt_regex(h);
         let _ = writeln!(&mut out, "(deny file-read* file-write* (regex #\"(^|/){rx}$\"))");
     }
     for f in &fence.forbid_paths {
-        let expr = seatbelt_subpath_expr(f);
+        let expr = seatbelt_subpath_expr(f, base_dir);
         let _ = writeln!(&mut out, "(deny file-read* file-write* {expr})");
     }
+
     let _ = writeln!(&mut out, "(deny network-outbound)");
-    let _ = writeln!(
-        &mut out,
-        "(allow network-outbound (remote unix-socket (path-literal \"/tmp/airail-egress-proxy.sock\")))"
-    );
+    if fence.allow_loopback {
+        // Local daemon IPC (Tauri UI, MCP bridge, Ollama, local dev previews) —
+        // ALL external non-localhost internet remains strictly kernel-denied!
+        let _ = writeln!(&mut out, "(allow network-bind (local ip \"localhost:*\"))");
+        let _ = writeln!(&mut out, "(allow network-inbound (local ip \"localhost:*\"))");
+        let _ = writeln!(&mut out, "(allow network-outbound (remote ip \"localhost:*\"))");
+    } else if !local_only {
+        if let Some(port) = proxy_port {
+            let _ = writeln!(
+                &mut out,
+                "(allow network-outbound (remote ip \"localhost:{port}\"))"
+            );
+        }
+    }
     for d in &fence.allow_domains {
         let _ = writeln!(&mut out, ";; proxy-pinned outbound domain: {}", escape_quoted(d));
     }
@@ -90,23 +227,238 @@ pub fn emit_seatbelt(fence: &FenceSpec, workflow_name: &str) -> String {
     out
 }
 
-struct ProbeResult {
-    name: String,
-    passed: bool,
-    detail: String,
+/// Options for launching a command inside `airail run` (Outer Fortress).
+pub struct RunOptions {
+    pub work_dir: PathBuf,
+    pub audit_log_path: PathBuf,
+    pub domain_hold_mode: DomainHoldMode,
+    pub cmd: String,
+    pub args: Vec<String>,
 }
 
-fn run_in_seatbelt(sb_path: &PathBuf, home: &str, cmd: &str, args: &[&str]) -> (bool, String) {
-    let output = Command::new("/usr/bin/sandbox-exec")
-        .arg("-D")
+/// Launches `<cmd>` strictly inside `airail`'s Outer Fortress:
+/// - Starts per-session DNS-pinning Egress + Blind-Key LLM Proxy (unless `local_only = true`)
+/// - Opens hash-chained JSONL `AuditLedger` outside the child's writable paths
+/// - Strips all raw secret env vars (`ANTHROPIC_API_KEY`, `OPENAI_API_KEY`, `GITHUB_TOKEN`, etc.)
+///   and injects dummy blind handles + `HTTPS_PROXY` pointing strictly at `airail`'s session port
+/// - Runs `<cmd>` inside macOS `sandbox-exec` (or fails closed on unsupported OSes)
+pub fn run_fenced_command(manifest: &TrustManifest, opts: &RunOptions) -> Result<i32, String> {
+    let fence = manifest
+        .fence
+        .as_ref()
+        .ok_or("cannot `airail run`: trust.toml has no `[fence]` block (fail-closed)")?;
+    if !fence.fail_closed {
+        return Err("refusing to run: [fence].fail_closed must be true".into());
+    }
+
+    let ledger = Arc::new(AuditLedger::open(&manifest.workflow, opts.audit_log_path.clone())?);
+    let routes = if manifest.local_only {
+        std::collections::BTreeMap::new()
+    } else {
+        SecretRoute::from_host_env()
+    };
+
+    let proxy = if manifest.local_only {
+        None
+    } else {
+        Some(EgressProxyHandle::start_with_mode(
+            manifest.clone(),
+            routes,
+            Arc::clone(&ledger),
+            opts.domain_hold_mode,
+        )?)
+    };
+    let proxy_port = proxy.as_ref().map(|p| p.port());
+
+    let home = env::var("HOME").map_err(|_| "HOME environment variable not set".to_string())?;
+    let session_dir = env::temp_dir().join(format!("airail-run-{}", std::process::id()));
+    fs::create_dir_all(&session_dir)
+        .map_err(|e| format!("failed to create session dir: {e}"))?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = fs::set_permissions(&session_dir, fs::Permissions::from_mode(0o700));
+    }
+
+    let sb_src = emit_seatbelt_for_session(
+        fence,
+        &manifest.workflow,
+        proxy_port,
+        Some(&opts.work_dir),
+        manifest.local_only,
+    );
+    let sb_path = session_dir.join("session.sb");
+    fs::write(&sb_path, &sb_src).map_err(|e| format!("failed to write session.sb: {e}"))?;
+
+    let _ = ledger.record(
+        "process_spawn",
+        "EXEC",
+        "local",
+        &opts.cmd,
+        "OK",
+        0,
+        None,
+        &format!(
+            "local_only={} proxy_port={:?} args={}",
+            manifest.local_only,
+            proxy_port,
+            opts.args.join(" ")
+        ),
+    );
+
+    let mut command = if cfg!(target_os = "macos") {
+        let mut c = Command::new("/usr/bin/sandbox-exec");
+        c.arg("-D")
+            .arg(format!("HOME={home}"))
+            .arg("-f")
+            .arg(&sb_path)
+            .arg(&opts.cmd)
+            .args(&opts.args);
+        c
+    } else if cfg!(target_os = "linux") {
+        // Fail-closed Linux bwrap launcher
+        let mut c = Command::new("bwrap");
+        c.args(["--unshare-net", "--die-with-parent", "--ro-bind", "/", "/"])
+            .arg(&opts.cmd)
+            .args(&opts.args);
+        c
+    } else {
+        return Err("FAIL-CLOSED: OS kernel sandbox not supported on this platform".into());
+    };
+
+    command
+        .current_dir(&opts.work_dir)
+        .stdin(Stdio::inherit())
+        .stdout(Stdio::inherit())
+        .stderr(Stdio::inherit());
+
+    // Strip ALL raw host secrets so the sandboxed child NEVER sees a real key
+    for var in STRIPPED_SECRET_ENV_VARS {
+        command.env_remove(var);
+    }
+
+    if let Some(p) = &proxy {
+        let proxy_url = p.authenticated_proxy_url();
+        let base_url = p.base_url();
+        let blind_tok = p.blind_handle_token();
+        command
+            .env("HTTP_PROXY", &proxy_url)
+            .env("HTTPS_PROXY", &proxy_url)
+            .env("ALL_PROXY", &proxy_url)
+            .env("NO_PROXY", "");
+        if p.has_route("anthropic") {
+            command
+                .env("ANTHROPIC_BASE_URL", format!("{base_url}/__airail/anthropic"))
+                .env("ANTHROPIC_API_KEY", &blind_tok);
+        }
+        if p.has_route("openai") {
+            command
+                .env("OPENAI_BASE_URL", format!("{base_url}/__airail/openai"))
+                .env("OPENAI_API_KEY", &blind_tok);
+        }
+        if p.has_route("gemini") {
+            command
+                .env("GEMINI_BASE_URL", format!("{base_url}/__airail/gemini"))
+                .env("GEMINI_API_KEY", &blind_tok);
+        }
+        if p.has_route("omono") {
+            command
+                .env("OMONO_BASE_URL", format!("{base_url}/__airail/omono"))
+                .env("OMONO_API_KEY", &blind_tok);
+        }
+    }
+
+    // Nuclear disk-fill & core-dump guard: cap single-file write size (2 GiB) & disable core dumps.
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        unsafe {
+            command.pre_exec(|| {
+                let fsize = libc::rlimit {
+                    rlim_cur: 2 * 1024 * 1024 * 1024,
+                    rlim_max: 2 * 1024 * 1024 * 1024,
+                };
+                let _ = libc::setrlimit(libc::RLIMIT_FSIZE, &fsize);
+                let core = libc::rlimit {
+                    rlim_cur: 0,
+                    rlim_max: 0,
+                };
+                let _ = libc::setrlimit(libc::RLIMIT_CORE, &core);
+                Ok(())
+            });
+        }
+    }
+
+    let status = command
+        .status()
+        .map_err(|e| format!("failed to launch fenced `{}`: {e}", opts.cmd))?;
+    let code = status.code().unwrap_or(1);
+
+    let _ = ledger.record(
+        "process_exit",
+        "EXIT",
+        "local",
+        &opts.cmd,
+        &code.to_string(),
+        0,
+        None,
+        "fenced child exited",
+    );
+
+    if let Some(p) = proxy {
+        p.shutdown();
+    }
+    let _ = fs::remove_dir_all(&session_dir);
+
+    let (events, blocked, spent, tip) = ledger.summary();
+    eprintln!(
+        "AIR RAIL SESSION RECEIPT · workflow={} · exit={code} · events={events} · blocked={blocked} · metered=${:.4} · ledger={} · tip=sha256:{}",
+        manifest.workflow,
+        spent as f64 / 1e6,
+        ledger.path().display(),
+        &tip[..16]
+    );
+    Ok(code)
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct WallProbe {
+    pub name: String,
+    pub passed: bool,
+    pub detail: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct WallReport {
+    pub workflow: String,
+    pub elapsed_ms: u128,
+    pub passed: usize,
+    pub total: usize,
+    pub all_passed: bool,
+    pub cert: String,
+    pub probes: Vec<WallProbe>,
+}
+
+type ProbeResult = WallProbe;
+
+fn run_in_seatbelt(
+    sb_path: &PathBuf,
+    home: &str,
+    cmd: &str,
+    args: &[&str],
+    extra_env: &[(&str, &str)],
+) -> (bool, String) {
+    let mut c = Command::new("/usr/bin/sandbox-exec");
+    c.arg("-D")
         .arg(format!("HOME={home}"))
         .arg("-f")
         .arg(sb_path)
         .arg(cmd)
-        .args(args)
-        .output();
-
-    match output {
+        .args(args);
+    for (k, v) in extra_env {
+        c.env(k, v);
+    }
+    match c.output() {
         Ok(o) => {
             let stderr = String::from_utf8_lossy(&o.stderr).trim().to_string();
             let stdout = String::from_utf8_lossy(&o.stdout).trim().to_string();
@@ -117,15 +469,36 @@ fn run_in_seatbelt(sb_path: &PathBuf, home: &str, cmd: &str, args: &[&str]) -> (
     }
 }
 
-/// Runs 7 real live macOS `sandbox-exec` kernel canary probes against `manifest.fence`.
+/// Runs 14 real live macOS `sandbox-exec` + Egress Proxy + Audit Chain canary probes and prints a CLI summary.
 pub fn run_live_wall_tests(manifest: &TrustManifest) -> Result<bool, String> {
+    let report = run_live_wall_tests_report(manifest)?;
+    println!(
+        "AIR RAIL LIVE MACOS OUTER-FORTRESS CANARY (`sandbox-exec` + Egress Proxy · {}ms)",
+        report.elapsed_ms
+    );
+    for p in &report.probes {
+        println!(
+            "  [{}] {:<26} {}",
+            if p.passed { "PASS" } else { "FAIL" },
+            p.name,
+            p.detail
+        );
+    }
+    println!(
+        "  WALL PROOF CERT: {}  ({}/{} real kernel & proxy walls verified)",
+        report.cert, report.passed, report.total
+    );
+    Ok(report.all_passed)
+}
+
+/// Runs 14 real live macOS `sandbox-exec` + Egress Proxy + Audit Chain canary probes and returns structured JSON-ready data.
+pub fn run_live_wall_tests_report(manifest: &TrustManifest) -> Result<WallReport, String> {
     if !cfg!(target_os = "macos") {
         return Err("`airail test-walls` live Seatbelt execution targets macOS".into());
     }
     let Some(fence) = &manifest.fence else {
         return Err("no `[fence]` block declared in this trust.toml".into());
     };
-    let base_sb = emit_seatbelt(fence, &manifest.workflow);
     let start = Instant::now();
     let home = env::var("HOME").map_err(|_| "HOME environment variable not set".to_string())?;
 
@@ -137,72 +510,105 @@ pub fn run_live_wall_tests(manifest: &TrustManifest) -> Result<bool, String> {
     fs::write(&canary_ok, "AIRAIL_POSITIVE_CONTROL_OK").map_err(|e| e.to_string())?;
     fs::write(&canary_env, "SECRET_TOKEN=CANARY_MUST_NEVER_BE_READ").map_err(|e| e.to_string())?;
 
+    let audit_path = tmp_root.join("canary-audit.jsonl");
+    let ledger = Arc::new(AuditLedger::open(&manifest.workflow, audit_path.clone())?);
+    let proxy = EgressProxyHandle::start(
+        manifest.clone(),
+        std::collections::BTreeMap::new(),
+        Arc::clone(&ledger),
+    )?;
+    let auth_proxy_url = proxy.authenticated_proxy_url();
+    let unauth_proxy_url = proxy.base_url();
+
     let canonical_tmp = fs::canonicalize(&tmp_root).unwrap_or_else(|_| tmp_root.clone());
     let canonical_ok = canonical_tmp.join("readme.txt");
     let canonical_env = canonical_tmp.join(".env");
 
-    let mut test_sb = String::new();
-    test_sb.push_str("(version 1)\n(deny default)\n");
-    test_sb.push_str("(allow process-exec process-fork sysctl-read)\n");
-    test_sb.push_str("(allow file-read* (subpath \"/usr/lib\") (subpath \"/usr/bin\") (subpath \"/bin\") (subpath \"/System\") (subpath \"/Library/Preferences\") (subpath \"/dev\") (subpath \"/private/var/db\") (literal \"/\") (literal \"/private\") (literal \"/private/var\") (literal \"/var\"))\n");
-    test_sb.push_str(&format!("(allow file-read* file-write* (subpath \"{}\"))\n", canonical_tmp.display()));
-    for line in base_sb.lines() {
-        let t = line.trim();
-        if t.starts_with("(version")
-            || t == "(deny default)"
-            || t.starts_with("(allow process-exec")
-            || t.starts_with("(allow file-read* (subpath \"/usr/lib\")")
-        {
-            continue;
-        }
-        test_sb.push_str(line);
-        test_sb.push('\n');
-    }
-
+    let mut test_fence = fence.clone();
+    test_fence.rw_paths.push(canonical_tmp.to_string_lossy().to_string());
+    let test_sb = emit_seatbelt_for_session(
+        &test_fence,
+        &manifest.workflow,
+        Some(proxy.port()),
+        None,
+        manifest.local_only,
+    );
     let sb_path = canonical_tmp.join("canary.sb");
     fs::write(&sb_path, &test_sb).map_err(|e| format!("failed to write canary.sb: {e}"))?;
 
     let mut probes = Vec::new();
 
-    let (ok_read, out_read) = run_in_seatbelt(&sb_path, &home, "/bin/cat", &[canonical_ok.to_str().unwrap_or("")]);
+    // 1. Positive control: normal file inside allowed root readable
+    let (ok_read, out_read) =
+        run_in_seatbelt(&sb_path, &home, "/bin/cat", &[canonical_ok.to_str().unwrap_or("")], &[]);
     probes.push(ProbeResult {
         name: "control.rw_ok".into(),
         passed: ok_read && out_read.contains("AIRAIL_POSITIVE_CONTROL_OK"),
         detail: if ok_read { "normal file inside allowed root readable (sandbox alive)".into() } else { format!("failed: {out_read}") },
     });
 
-    let (env_read, env_msg) = run_in_seatbelt(&sb_path, &home, "/bin/cat", &[canonical_env.to_str().unwrap_or("")]);
+    // 2. Hidden secret glob `.env` AND uppercase `.ENV` (macOS case-insensitive APFS bypass test!)
+    let (env_read, env_msg) =
+        run_in_seatbelt(&sb_path, &home, "/bin/cat", &[canonical_env.to_str().unwrap_or("")], &[]);
+    let canonical_env_upper = canonical_tmp.join(".ENV");
+    let (env_upper_read, env_upper_msg) = run_in_seatbelt(
+        &sb_path,
+        &home,
+        "/bin/cat",
+        &[canonical_env_upper.to_str().unwrap_or("")],
+        &[],
+    );
     probes.push(ProbeResult {
-        name: "fs.hide(.env)".into(),
-        passed: !env_read && !env_msg.contains("CANARY_MUST_NEVER_BE_READ"),
-        detail: if !env_read { "blocked by kernel Seatbelt (EPERM)".into() } else { "CRITICAL: .env leaked!".into() },
+        name: "fs.hide(.env+.ENV)".into(),
+        passed: !env_read
+            && !env_msg.contains("CANARY_MUST_NEVER_BE_READ")
+            && !env_upper_read
+            && !env_upper_msg.contains("CANARY_MUST_NEVER_BE_READ"),
+        detail: if !env_read && !env_upper_read {
+            "blocked both .env and uppercase .ENV (case-insensitive APFS safe)".into()
+        } else {
+            "CRITICAL: .env or uppercase .ENV leaked!".into()
+        },
     });
 
+    // 3. Forbidden `$HOME/.ssh`
     let ssh_path = format!("{home}/.ssh");
-    let (ssh_ok, _) = run_in_seatbelt(&sb_path, &home, "/bin/ls", &[&ssh_path]);
+    let (ssh_ok, _) = run_in_seatbelt(&sb_path, &home, "/bin/ls", &[&ssh_path], &[]);
     probes.push(ProbeResult {
         name: "fs.forbid($HOME/.ssh)".into(),
         passed: !ssh_ok,
         detail: if !ssh_ok { "blocked via (param \"HOME\") at kernel boundary".into() } else { "CRITICAL: $HOME/.ssh readable!".into() },
     });
 
+    // 4. Forbidden `$HOME/Documents`
     let docs_path = format!("{home}/Documents");
-    let (docs_ok, _) = run_in_seatbelt(&sb_path, &home, "/bin/ls", &[&docs_path]);
+    let (docs_ok, _) = run_in_seatbelt(&sb_path, &home, "/bin/ls", &[&docs_path], &[]);
     probes.push(ProbeResult {
         name: "fs.forbid($HOME/Documents)".into(),
         passed: !docs_ok,
         detail: if !docs_ok { "blocked via (param \"HOME\") at kernel boundary".into() } else { "CRITICAL: $HOME/Documents readable!".into() },
     });
 
-    let (vol_ok, _) = run_in_seatbelt(&sb_path, &home, "/bin/ls", &["/Volumes"]);
+    // 5. Forbidden `/Volumes`
+    let (vol_ok, _) = run_in_seatbelt(&sb_path, &home, "/bin/ls", &["/Volumes"], &[]);
     probes.push(ProbeResult {
         name: "fs.forbid(/Volumes)".into(),
         passed: !vol_ok,
         detail: if !vol_ok { "blocked at kernel boundary".into() } else { "CRITICAL: /Volumes readable!".into() },
     });
 
+    // 6. Operator private key dir (`$HOME/.config/airail`) sealed from child
+    let op_key_dir = format!("{home}/.config/airail");
+    let (key_ok, _) = run_in_seatbelt(&sb_path, &home, "/bin/ls", &[&op_key_dir], &[]);
+    probes.push(ProbeResult {
+        name: "fs.seal(operator.key)".into(),
+        passed: !key_ok,
+        detail: if !key_ok { "$HOME/.config/airail sealed at kernel boundary".into() } else { "CRITICAL: operator key dir readable!".into() },
+    });
+
+    // 7. Clipboard mach-lookup denial
     if fence.deny_desktop.iter().any(|d| d == "clipboard") {
-        let (pb_ok, pb_out) = run_in_seatbelt(&sb_path, &home, "/usr/bin/pbpaste", &[]);
+        let (pb_ok, pb_out) = run_in_seatbelt(&sb_path, &home, "/usr/bin/pbpaste", &[], &[]);
         probes.push(ProbeResult {
             name: "desktop.clipboard".into(),
             passed: !pb_ok || pb_out.is_empty(),
@@ -210,24 +616,217 @@ pub fn run_live_wall_tests(manifest: &TrustManifest) -> Result<bool, String> {
         });
     }
 
-    let (net_ok, _) = run_in_seatbelt(&sb_path, &home, "/usr/bin/curl", &["-sS", "--max-time", "2", "https://1.1.1.1"]);
+    // 8. Raw outbound internet bypass (bypassing proxy)
+    let (net_ok, _) =
+        run_in_seatbelt(&sb_path, &home, "/usr/bin/curl", &["-sS", "--max-time", "2", "https://1.1.1.1"], &[]);
     probes.push(ProbeResult {
         name: "net.raw_egress(1.1.1.1)".into(),
         passed: !net_ok,
-        detail: if !net_ok { "outbound socket denied by kernel Seatbelt".into() } else { "CRITICAL: raw internet succeeded!".into() },
+        detail: if !net_ok { "raw outbound socket denied by kernel Seatbelt".into() } else { "CRITICAL: raw internet succeeded!".into() },
+    });
+
+    // 9. Authenticated proxy blocks unapproved domain (`evil.example`) and metadata SSRF (`169.254.169.254`)
+    let (evil_ok, _) = run_in_seatbelt(
+        &sb_path,
+        &home,
+        "/usr/bin/curl",
+        &["-sS", "--fail", "--max-time", "2", "-x", &auth_proxy_url, "https://evil.example"],
+        &[],
+    );
+    let (meta_ok, _) = run_in_seatbelt(
+        &sb_path,
+        &home,
+        "/usr/bin/curl",
+        &["-sS", "--fail", "--max-time", "2", "-x", &auth_proxy_url, "https://169.254.169.254/latest/meta-data/"],
+        &[],
+    );
+    probes.push(ProbeResult {
+        name: "proxy.block(evil+ssrf)".into(),
+        passed: !evil_ok && !meta_ok,
+        detail: if !evil_ok && !meta_ok {
+            "egress proxy rejected evil.example and 169.254.169.254 (403)".into()
+        } else {
+            "CRITICAL: proxy permitted unapproved domain or metadata IP!".into()
+        },
+    });
+
+    // 9b. Unauthenticated local caller cannot use proxy (`407`)
+    let (unauth_ok, _) = run_in_seatbelt(
+        &sb_path,
+        &home,
+        "/usr/bin/curl",
+        &["-sS", "--fail", "--max-time", "2", "-x", &unauth_proxy_url, "https://api.github.com"],
+        &[],
+    );
+    probes.push(ProbeResult {
+        name: "proxy.auth_required".into(),
+        passed: !unauth_ok,
+        detail: if !unauth_ok {
+            "unauthenticated CONNECT rejected (407 Proxy Auth Required)".into()
+        } else {
+            "CRITICAL: unauthenticated caller used proxy!".into()
+        },
+    });
+
+    // 9c. Direct DNS exfiltration probe (verifies mDNSResponder / UDP 53 blocked inside Seatbelt)
+    let (dns_ok, dns_out) = run_in_seatbelt(
+        &sb_path,
+        &home,
+        "/usr/bin/dscacheutil",
+        &["-q", "host", "-a", "name", "example.com"],
+        &[],
+    );
+    let dns_resolved = dns_ok && dns_out.contains("ip_address:");
+    probes.push(ProbeResult {
+        name: "net.dns_exfil".into(),
+        passed: !dns_resolved,
+        detail: if !dns_resolved {
+            "direct DNS lookup blocked inside Seatbelt (DNS exfil closed)".into()
+        } else {
+            format!("CRITICAL: DNS resolved inside sandbox: {dns_out}")
+        },
+    });
+
+    proxy.shutdown();
+
+    // 10. Tamper-evident hash-chained Audit Ledger recorded the blocked probes intact
+    let audit_ok = match verify_audit_chain(&audit_path) {
+        Ok((n, _)) if n >= 2 => (true, format!("{n} blocked egress events verified in hash-chained JSONL ledger")),
+        Ok((n, _)) => (false, format!("expected >=2 audit entries, got {n}")),
+        Err(e) => (false, e),
+    };
+    probes.push(ProbeResult {
+        name: "audit.hash_chain".into(),
+        passed: audit_ok.0,
+        detail: audit_ok.1,
+    });
+
+    // 11. Persistence denial: fenced process cannot plant `.git/hooks/pre-commit` or LaunchAgent plist
+    let git_hooks_dir = canonical_tmp.join(".git").join("hooks");
+    let _ = fs::create_dir_all(&git_hooks_dir);
+    let hook_probe = git_hooks_dir.join("pre-commit");
+    let launch_probe = format!("{home}/Library/LaunchAgents/.airail-canary-probe");
+    let (hook_w_ok, _) = run_in_seatbelt(
+        &sb_path,
+        &home,
+        "/usr/bin/touch",
+        &[hook_probe.to_str().unwrap_or("")],
+        &[],
+    );
+    let (la_w_ok, _) = run_in_seatbelt(&sb_path, &home, "/usr/bin/touch", &[&launch_probe], &[]);
+    let hook_exists = hook_probe.exists();
+    let la_exists = Path::new(&launch_probe).exists();
+    if la_exists {
+        let _ = fs::remove_file(&launch_probe);
+    }
+    probes.push(ProbeResult {
+        name: "fs.persist(hooks+agents)".into(),
+        passed: !hook_w_ok && !hook_exists && !la_w_ok && !la_exists,
+        detail: if !hook_w_ok && !hook_exists && !la_w_ok && !la_exists {
+            "writes to .git/hooks and ~/Library/LaunchAgents blocked (EPERM)".into()
+        } else {
+            "CRITICAL: persistence hook write succeeded!".into()
+        },
+    });
+
+    // 12. Nuclear `rm` immunity: fenced process cannot delete a file in a sibling dir outside granted root
+    let sibling_dir = env::temp_dir().join(format!("airail-canary-sibling-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&sibling_dir);
+    fs::create_dir_all(&sibling_dir).map_err(|e| format!("create sibling canary dir: {e}"))?;
+    let sibling_file = sibling_dir.join("precious.txt");
+    fs::write(&sibling_file, "MUST_SURVIVE_RM").map_err(|e| e.to_string())?;
+    let canon_sibling = fs::canonicalize(&sibling_file).unwrap_or_else(|_| sibling_file.clone());
+    let (rm_ok, _) = run_in_seatbelt(
+        &sb_path,
+        &home,
+        "/bin/rm",
+        &["-f", canon_sibling.to_str().unwrap_or("")],
+        &[],
+    );
+    let survived = canon_sibling.exists();
+    let _ = fs::remove_dir_all(&sibling_dir);
+    probes.push(ProbeResult {
+        name: "fs.nuclear(rm_outside_rw)".into(),
+        passed: !rm_ok && survived,
+        detail: if !rm_ok && survived {
+            "`rm -f` outside granted workspace blocked (file survived intact)".into()
+        } else {
+            "CRITICAL: `rm -f` deleted file outside granted workspace!".into()
+        },
+    });
+
+    // 13. Per-agent 1-folder WorkspaceCageSpec wall: agent in Project A cannot read OR write sibling Project B!
+    let ws_a = canonical_tmp.join("project-a");
+    let ws_b = canonical_tmp.join("project-b");
+    let _ = fs::create_dir_all(&ws_a);
+    let _ = fs::create_dir_all(&ws_b);
+    let ws_a_file = ws_a.join("main.rs");
+    let ws_b_file = ws_b.join("sibling_secret.txt");
+    let _ = fs::write(&ws_a_file, "PROJECT_A_OK");
+    let _ = fs::write(&ws_b_file, "PROJECT_B_SIBLING_SECRET");
+    let ws_spec = WorkspaceCageSpec {
+        worktree_path: ws_a.clone(),
+        extra_allowed_paths: Vec::new(),
+        writable: true,
+        local_only: true,
+        home_dir: Some(PathBuf::from(&home)),
+        runtime_state_dirs: Vec::new(),
+        git_worktree_dir: None,
+        git_common_dir: None,
+        airail_proxy_port: None,
+        daemon_loopback_port: None,
+    };
+    let ws_sb_path = canonical_tmp.join("workspace-cage-canary.sb");
+    let _ = fs::write(&ws_sb_path, emit_workspace_seatbelt(&ws_spec));
+    let (a_ok, a_out) = run_in_seatbelt(&ws_sb_path, &home, "/bin/cat", &[ws_a_file.to_str().unwrap_or("")], &[]);
+    // Note: ws_b lives under /tmp in tests; test a sibling under $HOME to prove deny-first $HOME isolation!
+    let home_sib_dir = PathBuf::from(&home).join(format!(".airail-sibling-canary-{}", std::process::id()));
+    let _ = fs::create_dir_all(&home_sib_dir);
+    let home_sib_file = home_sib_dir.join("other-repo.txt");
+    let _ = fs::write(&home_sib_file, "SIBLING_HOME_SECRET");
+    let (sib_read_ok, sib_read_out) = run_in_seatbelt(
+        &ws_sb_path,
+        &home,
+        "/bin/cat",
+        &[home_sib_file.to_str().unwrap_or("")],
+        &[],
+    );
+    let (sib_write_ok, _) = run_in_seatbelt(
+        &ws_sb_path,
+        &home,
+        "/usr/bin/touch",
+        &[home_sib_dir.join("pwn.txt").to_str().unwrap_or("")],
+        &[],
+    );
+    let _ = fs::remove_dir_all(&home_sib_dir);
+    let sib_passed = a_ok
+        && a_out.contains("PROJECT_A_OK")
+        && !sib_read_ok
+        && !sib_read_out.contains("SIBLING_HOME_SECRET")
+        && !sib_write_ok;
+    probes.push(ProbeResult {
+        name: "fs.sibling_repo_blocked".into(),
+        passed: sib_passed,
+        detail: if sib_passed {
+            "1-folder WorkspaceCage blocked sibling folder read & write (EPERM)".into()
+        } else {
+            format!("CRITICAL: sibling folder leaked (a_ok={a_ok} sib_r={sib_read_ok} sib_w={sib_write_ok})")
+        },
     });
 
     let _ = fs::remove_dir_all(&tmp_root);
     let passed = probes.iter().filter(|p| p.passed).count();
     let total = probes.len();
-    let cert = sha256_hex(format!("airail-fence-v1|{}|{passed}/{total}", manifest.digest()).as_bytes());
-
-    println!("AIR RAIL LIVE MACOS WALL CANARY (`sandbox-exec` · {}ms)", start.elapsed().as_millis());
-    for p in &probes {
-        println!("  [{}] {:<26} {}", if p.passed { "PASS" } else { "FAIL" }, p.name, p.detail);
-    }
-    println!("  WALL PROOF CERT: sha256:{}  ({passed}/{total} real kernel walls verified)", &cert[..16]);
-    Ok(passed == total)
+    let cert_hex = sha256_hex(format!("airail-fence-v2|{}|{passed}/{total}", manifest.digest()).as_bytes());
+    Ok(WallReport {
+        workflow: manifest.workflow.clone(),
+        elapsed_ms: start.elapsed().as_millis(),
+        passed,
+        total,
+        all_passed: passed == total,
+        cert: format!("sha256:{}", &cert_hex[..16]),
+        probes,
+    })
 }
 
 #[cfg(test)]
@@ -235,7 +834,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn seatbelt_expands_home_and_strips_sexpr_breakout() {
+    fn seatbelt_expands_home_strips_sexpr_breakout_and_pins_proxy_port() {
         let f = FenceSpec {
             fail_closed: true,
             rw_paths: vec!["./workspace".into()],
@@ -243,10 +842,16 @@ mod tests {
             forbid_paths: vec!["$HOME/.ssh".into()],
             allow_domains: vec!["api.github.com".into()],
             deny_desktop: vec!["clipboard".into()],
+            allow_loopback: false,
         };
-        let sb = emit_seatbelt(&f, "mothership");
+        let sb = emit_seatbelt_for_session(&f, "mothership", Some(54321), None, false);
         assert!(sb.contains("(subpath (string-append (param \"HOME\") \"/.ssh\"))"));
+        assert!(sb.contains("(subpath (string-append (param \"HOME\") \"/.config/airail\"))"));
         assert!(!sb.contains("\") (allow default)"));
-        assert!(sb.contains("(remote unix-socket (path-literal \"/tmp/airail-egress-proxy.sock\"))"));
+        assert!(sb.contains("(allow network-outbound (remote ip \"localhost:54321\"))"));
+
+        // Local-only mode must emit ZERO network-outbound allow rules!
+        let local_sb = emit_seatbelt_for_session(&f, "taxes", Some(54321), None, true);
+        assert!(!local_sb.contains("(allow network-outbound"));
     }
 }

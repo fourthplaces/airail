@@ -1,6 +1,6 @@
-# Air Rail (`.rail`) — v2 Architecture: The 4-Primitive Proof-Carrying Railway
+# Air Rail (`.rail`) — Historical v2 DSL Exploration (Superseded by v0.3 Outer Fortress)
 
-> **The Selling Point:** Let AI vibe-code multi-day, real-world autonomous systems in 30 seconds—and trust them with a FaceID tap—because a deterministic compiler proves the blast radius into a 6-line Trust Contract, humans steer from a 1-tap mobile curtain, and every human edit automatically compiles the track closer to measured autopilot.
+> **Current Architecture:** Air Rail v0.3 retired the custom `.rail` text DSL in favor of a smaller, auditable **Outer Fortress** (`airail run` + Ed25519-signed `trust.toml`/`trust.lock` + per-session DNS-pinning Egress & Blind-Key LLM Proxy + tamper-evident JSONL AI Audit Ledger + authenticated Ed25519 human approvals). See [`README.md`](../README.md) for the live architecture, CLI reference, and examples.
 >
 > **Homework Doc:** [docs/airail-homework.md](./airail-homework.md)
 

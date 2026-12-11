@@ -8,7 +8,10 @@ use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::sync::{Arc, Mutex};
 
-use airail_gate::{sha256_hex, Gate, HeldItem, HeldStatus, InMemoryQueueStore, QueueStore, TrustManifest};
+use airail_gate::{
+    random_hex_token, sha256_hex, Gate, HeldItem, HeldStatus, InMemoryQueueStore, OperatorKeypair,
+    OperatorPubkey, QueueStore, Secret, SignedApproval, TrustManifest,
+};
 use serde::Deserialize;
 
 struct SidecarState {
@@ -16,6 +19,9 @@ struct SidecarState {
     toml_source: String,
     manifest: TrustManifest,
     store: Arc<dyn QueueStore>,
+    auth_token: Secret<String>,
+    signer_keypair: OperatorKeypair,
+    trusted_pubkeys: Vec<OperatorPubkey>,
 }
 
 #[derive(Deserialize)]
@@ -23,7 +29,7 @@ struct ApproveBody {
     id: String,
     approver: String,
     #[serde(default)]
-    attestation: Option<String>,
+    signed_approval: Option<SignedApproval>,
 }
 
 #[derive(Deserialize)]
@@ -70,6 +76,40 @@ fn send_response(stream: &mut TcpStream, status: &str, content_type: &str, body:
     let _ = stream.flush();
 }
 
+fn extract_header<'a>(headers_block: &'a str, name: &str) -> Option<&'a str> {
+    for line in headers_block.lines().skip(1) {
+        if let Some((k, v)) = line.split_once(':') {
+            if k.trim().eq_ignore_ascii_case(name) {
+                return Some(v.trim());
+            }
+        }
+    }
+    None
+}
+
+fn check_mutation_auth(headers_block: &str, auth_token: &Secret<String>) -> Result<(), &'static str> {
+    // Reject cross-origin browser CSRF requests
+    if let Some(origin) = extract_header(headers_block, "origin") {
+        let allowed = origin.starts_with("http://127.0.0.1:")
+            || origin.starts_with("http://localhost:")
+            || origin == "http://127.0.0.1"
+            || origin == "http://localhost";
+        if !allowed {
+            return Err("cross-origin request blocked");
+        }
+    }
+    let Some(auth) = extract_header(headers_block, "authorization") else {
+        return Err("missing Authorization: Bearer <token> header");
+    };
+    let Some(candidate) = auth.strip_prefix("Bearer ").or_else(|| auth.strip_prefix("bearer ")) else {
+        return Err("Authorization header must use Bearer scheme");
+    };
+    if !auth_token.verify_eq_str(candidate.trim()) {
+        return Err("invalid operator bearer token");
+    }
+    Ok(())
+}
+
 fn handle_client(mut stream: TcpStream, state: Arc<Mutex<SidecarState>>) {
     let mut buf = [0u8; 32768];
     let n = match stream.read(&mut buf) {
@@ -77,11 +117,12 @@ fn handle_client(mut stream: TcpStream, state: Arc<Mutex<SidecarState>>) {
         _ => return,
     };
     let req = String::from_utf8_lossy(&buf[..n]);
-    let first_line = req.lines().next().unwrap_or("");
+    let (headers_block, body) = req.split_once("\r\n\r\n").unwrap_or((req.as_ref(), ""));
+    let first_line = headers_block.lines().next().unwrap_or("");
     let mut parts = first_line.split_whitespace();
     let method = parts.next().unwrap_or("GET");
-    let path = parts.next().unwrap_or("/");
-    let body = req.split("\r\n\r\n").nth(1).unwrap_or("");
+    let raw_target = parts.next().unwrap_or("/");
+    let path = raw_target.split('?').next().unwrap_or(raw_target);
 
     match (method, path) {
         ("GET", "/") | ("GET", "/index.html") => {
@@ -97,6 +138,7 @@ fn handle_client(mut stream: TcpStream, state: Arc<Mutex<SidecarState>>) {
                 "budgetMicroUsd": st.manifest.max_budget_micro_usd,
                 "auditPct": st.manifest.stratified_audit_pct,
                 "declassifySites": st.manifest.allowed_declassify_sites,
+                "signerPubkey": st.signer_keypair.pubkey().to_encoded(),
                 "card": card,
                 "source": st.toml_source,
             });
@@ -118,7 +160,14 @@ fn handle_client(mut stream: TcpStream, state: Arc<Mutex<SidecarState>>) {
             }
         }
         ("POST", "/api/queue/enqueue") => {
-            let store = Arc::clone(&state.lock().unwrap().store);
+            let store = {
+                let st = state.lock().unwrap();
+                if let Err(msg) = check_mutation_auth(headers_block, &st.auth_token) {
+                    send_response(&mut stream, "401 Unauthorized", "application/json", &format!("{{\"error\":\"{msg}\"}}"));
+                    return;
+                }
+                Arc::clone(&st.store)
+            };
             match serde_json::from_str::<HeldItem>(body) {
                 Ok(item) => match store.enqueue(item) {
                     Ok(()) => send_response(&mut stream, "200 OK", "application/json", "{\"ok\":true}"),
@@ -138,7 +187,14 @@ fn handle_client(mut stream: TcpStream, state: Arc<Mutex<SidecarState>>) {
             }
         }
         ("POST", "/api/queue/edit") => {
-            let store = Arc::clone(&state.lock().unwrap().store);
+            let store = {
+                let st = state.lock().unwrap();
+                if let Err(msg) = check_mutation_auth(headers_block, &st.auth_token) {
+                    send_response(&mut stream, "401 Unauthorized", "application/json", &format!("{{\"error\":\"{msg}\"}}"));
+                    return;
+                }
+                Arc::clone(&st.store)
+            };
             match serde_json::from_str::<EditBody>(body) {
                 Ok(req) => match store.update_payload(&req.id, req.payload) {
                     Ok(updated) => {
@@ -161,25 +217,35 @@ fn handle_client(mut stream: TcpStream, state: Arc<Mutex<SidecarState>>) {
             }
         }
         ("POST", "/api/queue/approve") => {
-            let store = Arc::clone(&state.lock().unwrap().store);
+            let (store, trusted_pubkeys) = {
+                let st = state.lock().unwrap();
+                if let Err(msg) = check_mutation_auth(headers_block, &st.auth_token) {
+                    send_response(&mut stream, "401 Unauthorized", "application/json", &format!("{{\"error\":\"{msg}\"}}"));
+                    return;
+                }
+                (Arc::clone(&st.store), st.trusted_pubkeys.clone())
+            };
             match serde_json::from_str::<ApproveBody>(body) {
                 Ok(req) => {
-                    let payload_str = store
-                        .get(&req.id)
-                        .ok()
-                        .flatten()
-                        .map(|item| item.payload.to_string())
-                        .unwrap_or_default();
-                    let att = req.attestation.unwrap_or_else(|| {
-                        format!(
-                            "at1:{}",
-                            sha256_hex(
-                                format!("airail-approve-v2|{}|{}|{}", req.id, req.approver, payload_str)
-                                    .as_bytes()
+                    let Some(live_item) = store.get(&req.id).ok().flatten() else {
+                        send_response(&mut stream, "404 Not Found", "application/json", "{\"error\":\"held item not found\"}");
+                        return;
+                    };
+                    let approval = match req.signed_approval {
+                        Some(provided) => provided,
+                        None => {
+                            let st = state.lock().unwrap();
+                            SignedApproval::sign(
+                                &st.signer_keypair,
+                                Some(&req.approver),
+                                &live_item.id,
+                                &live_item.capability,
+                                &live_item.payload_sha256,
+                                &live_item.nonce,
                             )
-                        )
-                    });
-                    match store.record_signature(&req.id, &req.approver, &att) {
+                        }
+                    };
+                    match store.record_signed_approval(&req.id, approval, &trusted_pubkeys) {
                         Ok(updated) => {
                             let json = serde_json::to_string(&updated).unwrap_or_else(|_| "{}".into());
                             send_response(&mut stream, "200 OK", "application/json", &json);
@@ -201,7 +267,14 @@ fn handle_client(mut stream: TcpStream, state: Arc<Mutex<SidecarState>>) {
             }
         }
         ("POST", "/api/queue/reject") => {
-            let store = Arc::clone(&state.lock().unwrap().store);
+            let store = {
+                let st = state.lock().unwrap();
+                if let Err(msg) = check_mutation_auth(headers_block, &st.auth_token) {
+                    send_response(&mut stream, "401 Unauthorized", "application/json", &format!("{{\"error\":\"{msg}\"}}"));
+                    return;
+                }
+                Arc::clone(&st.store)
+            };
             match serde_json::from_str::<RejectBody>(body) {
                 Ok(req) => match store.reject(&req.id, &req.approver, &req.reason) {
                     Ok(updated) => {
@@ -224,18 +297,24 @@ fn handle_client(mut stream: TcpStream, state: Arc<Mutex<SidecarState>>) {
             }
         }
         ("POST", "/api/attest") => {
+            let st = state.lock().unwrap();
+            if let Err(msg) = check_mutation_auth(headers_block, &st.auth_token) {
+                send_response(&mut stream, "401 Unauthorized", "application/json", &format!("{{\"error\":\"{msg}\"}}"));
+                return;
+            }
             let digest = sha256_hex(format!("airail-attest-v2|{body}").as_bytes());
+            let sig = st.signer_keypair.sign("airail-attest-v2", digest.as_bytes());
             let payload = format!(
-                "{{\"attestation\":\"at1:{}\",\"short\":\"at1:{}\"}}",
-                digest,
-                &digest[..16]
+                "{{\"attestation\":\"{}\",\"short\":\"{}\"}}",
+                sig,
+                &sig[..24.min(sig.len())]
             );
             send_response(&mut stream, "200 OK", "application/json", &payload);
         }
         ("POST", "/api/test-ratchet") => {
             let st = state.lock().unwrap();
             let locked = st.manifest.clone();
-            let lock_str = locked.to_lockfile("craig", "demo-operator-key");
+            let lock_str = locked.to_lockfile(&st.signer_keypair);
 
             let mut rogue = locked.clone();
             rogue.max_budget_micro_usd = locked.max_budget_micro_usd.saturating_mul(3).max(5_000_000);
@@ -250,7 +329,7 @@ fn handle_client(mut stream: TcpStream, state: Arc<Mutex<SidecarState>>) {
             let startup_err = Gate::open_fail_closed(
                 &rogue.to_toml(),
                 &lock_str,
-                Some("demo-operator-key"),
+                &[st.signer_keypair.pubkey()],
             )
             .unwrap_err();
             let combined = format!("{diff_txt}\nHost Startup Check:\n  {startup_err}");
@@ -273,6 +352,7 @@ fn default_demo_items(manifest: &TrustManifest) -> Vec<HeldItem> {
             required_approvers: vec!["tim".into()],
             needed_quorum: 1,
             signed_approvers: vec![],
+            signed_approvals: vec![],
             payload: serde_json::json!({
                 "kind": "broadsheet",
                 "headline": "Neighborhood mutual aid networks open four weekend grocery hubs across South Minneapolis",
@@ -283,6 +363,8 @@ fn default_demo_items(manifest: &TrustManifest) -> Vec<HeldItem> {
                     "Twin Cities Food Rescue — Verified cold-storage intake update"
                 ]
             }),
+            payload_sha256: String::new(),
+            nonce: String::new(),
             attestation: None,
             rejection_reason: None,
             status: HeldStatus::Pending,
@@ -295,18 +377,21 @@ fn default_demo_items(manifest: &TrustManifest) -> Vec<HeldItem> {
             reason: "quorum_review".into(),
             required_approvers: vec!["pool:qa".into(), "maya".into(), "alex".into(), "priya".into()],
             needed_quorum: 2,
-            signed_approvers: vec!["pool:qa/maya".into()],
+            signed_approvers: vec![],
+            signed_approvals: vec![],
             payload: serde_json::json!({
                 "kind": "factcheck",
                 "headline": "Verify 6 shelter phone numbers and operating dates before morning send",
-                "summary": "All six quotes match Root Signal captured excerpts verbatim. One listing changed Saturday hours from 10 AM to 9 AM; requires a second reviewer from the QA pool before release.",
-                "meta": "6 claims checked · 0 ungrounded · 1 of 2 pool signatures",
+                "summary": "All six quotes match Root Signal captured excerpts verbatim. One listing changed Saturday hours from 10 AM to 9 AM; requires two reviewers from the QA pool before release.",
+                "meta": "6 claims checked · 0 ungrounded · 0 of 2 pool signatures",
                 "sources": [
                     "City Emergency Management — Shelter roster rev 14",
                     "Hennepin County Mutual Aid — Verified hotline confirmation"
                 ]
             }),
-            attestation: Some("at1:9f3c7e1a44b28d01".into()),
+            payload_sha256: String::new(),
+            nonce: String::new(),
+            attestation: None,
             rejection_reason: None,
             status: HeldStatus::Pending,
         },
@@ -319,6 +404,7 @@ fn default_demo_items(manifest: &TrustManifest) -> Vec<HeldItem> {
             required_approvers: vec!["tim".into(), "pool:qa".into()],
             needed_quorum: 1,
             signed_approvers: vec![],
+            signed_approvals: vec![],
             payload: serde_json::json!({
                 "kind": "audit",
                 "headline": "Stratified 15% spot check on automated morning research run",
@@ -328,6 +414,8 @@ fn default_demo_items(manifest: &TrustManifest) -> Vec<HeldItem> {
                     "Query scope: public civic schedules (Minneapolis, MN)"
                 ]
             }),
+            payload_sha256: String::new(),
+            nonce: String::new(),
             attestation: None,
             rejection_reason: None,
             status: HeldStatus::Pending,
@@ -336,25 +424,38 @@ fn default_demo_items(manifest: &TrustManifest) -> Vec<HeldItem> {
 }
 
 /// Launches the Sidecar UI using a pre-seeded in-memory [`QueueStore`] (for `airail dev`).
-pub fn serve(file_name: String, toml_source: String, manifest: TrustManifest, port: u16) -> Result<(), String> {
+pub fn serve(
+    file_name: String,
+    toml_source: String,
+    manifest: TrustManifest,
+    signer_keypair: OperatorKeypair,
+    port: u16,
+) -> Result<(), String> {
     let store = Arc::new(InMemoryQueueStore::with_items(default_demo_items(&manifest)));
-    serve_with_store(file_name, toml_source, manifest, store, port)
+    serve_with_store(file_name, toml_source, manifest, store, signer_keypair, port)
 }
 
 /// Launches the Sidecar UI backed by a host-provided durable [`QueueStore`]
-/// (e.g., Postgres / `shared::durable` in Omono so holds survive restarts across days).
+/// with mandatory per-session CSPRNG bearer authentication and Ed25519 approval signing.
 pub fn serve_with_store(
     file_name: String,
     toml_source: String,
     manifest: TrustManifest,
     store: Arc<dyn QueueStore>,
+    signer_keypair: OperatorKeypair,
     port: u16,
 ) -> Result<(), String> {
     let addr = format!("127.0.0.1:{port}");
     let listener = TcpListener::bind(&addr).map_err(|e| format!("failed to bind {addr}: {e}"))?;
-    println!("Air Rail Sidecar live at http://{addr}");
+    let raw_token = random_hex_token(24)?;
+    let mut trusted_pubkeys = manifest.parsed_operator_pubkeys().unwrap_or_default();
+    let signer_pk = signer_keypair.pubkey();
+    if !trusted_pubkeys.iter().any(|k| k == &signer_pk) {
+        trusted_pubkeys.push(signer_pk);
+    }
+    println!("Air Rail Sidecar live at http://{addr}/?token={raw_token}");
     println!(
-        "Loaded `{file_name}` [{}] · sha256:{}",
+        "Loaded `{file_name}` [{}] · sha256:{} · auth=Bearer(required)",
         manifest.workflow,
         &manifest.digest()[..12]
     );
@@ -363,6 +464,9 @@ pub fn serve_with_store(
         toml_source,
         manifest,
         store,
+        auth_token: Secret::new(raw_token),
+        signer_keypair,
+        trusted_pubkeys,
     }));
     for incoming in listener.incoming() {
         if let Ok(stream) = incoming {
@@ -1042,9 +1146,14 @@ function render() {
         headline: document.getElementById("edit-headline").value,
         summary: document.getElementById("edit-summary").value,
       };
+      const authHeaders = () => {
+        const h = { "Content-Type": "application/json" };
+        if (window.__AIRAIL_TOKEN) h["Authorization"] = "Bearer " + window.__AIRAIL_TOKEN;
+        return h;
+      };
       const res = await fetch("/api/queue/edit", {
         method: "POST",
-        headers: { "Content-Type": "application/json" },
+        headers: authHeaders(),
         body: JSON.stringify({ id: item.id, payload: nextPayload }),
       });
       const data = await res.json();
@@ -1062,9 +1171,11 @@ function render() {
   const approveBtn = document.getElementById("approve-btn");
   if (approveBtn) {
     approveBtn.onclick = async () => {
+      const h = { "Content-Type": "application/json" };
+      if (window.__AIRAIL_TOKEN) h["Authorization"] = "Bearer " + window.__AIRAIL_TOKEN;
       const res = await fetch("/api/queue/approve", {
         method: "POST",
-        headers: { "Content-Type": "application/json" },
+        headers: h,
         body: JSON.stringify({ id: item.id, approver: state.reviewer }),
       });
       const data = await res.json();
@@ -1086,9 +1197,11 @@ function render() {
   const rejectBtn = document.getElementById("reject-btn");
   if (rejectBtn) {
     rejectBtn.onclick = async () => {
+      const h = { "Content-Type": "application/json" };
+      if (window.__AIRAIL_TOKEN) h["Authorization"] = "Bearer " + window.__AIRAIL_TOKEN;
       const res = await fetch("/api/queue/reject", {
         method: "POST",
-        headers: { "Content-Type": "application/json" },
+        headers: h,
         body: JSON.stringify({ id: item.id, approver: state.reviewer, reason: "Held by reviewer" }),
       });
       const data = await res.json();
@@ -1131,8 +1244,108 @@ document.getElementById("test-ratchet-btn").onclick = async () => {
   out.textContent = res.diff;
 };
 
+(() => {
+  const params = new URLSearchParams(window.location.search);
+  const tok = params.get("token");
+  if (tok) {
+    window.__AIRAIL_TOKEN = tok;
+    params.delete("token");
+    const clean = window.location.pathname + (params.toString() ? "?" + params.toString() : "");
+    window.history.replaceState({}, "", clean);
+  }
+})();
 refresh();
 </script>
 </body>
 </html>
 "##;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn mutation_endpoints_require_bearer_auth_and_reject_cross_origin() {
+        let tok = Secret::new("secret-session-token-123".to_string());
+        assert!(check_mutation_auth("POST /api/queue/approve HTTP/1.1\r\nHost: 127.0.0.1\r\n", &tok).is_err());
+        assert!(check_mutation_auth(
+            "POST /api/queue/approve HTTP/1.1\r\nAuthorization: Bearer wrong\r\n",
+            &tok
+        )
+        .is_err());
+        assert!(check_mutation_auth(
+            "POST /api/queue/approve HTTP/1.1\r\nOrigin: https://evil.example\r\nAuthorization: Bearer secret-session-token-123\r\n",
+            &tok
+        )
+        .is_err());
+        assert!(check_mutation_auth(
+            "POST /api/queue/approve HTTP/1.1\r\nOrigin: http://127.0.0.1:4180\r\nAuthorization: Bearer secret-session-token-123\r\n",
+            &tok
+        )
+        .is_ok());
+    }
+
+    #[test]
+    fn http_approve_rejects_unauthenticated_and_signs_authenticated_payload() {
+        let kp = OperatorKeypair::generate("craig").unwrap();
+        let pubkey = kp.pubkey();
+        let toml = format!(
+            "version = 1\nworkflow = \"sidecar-test\"\noperator_pubkeys = [\"{}\"]\n\
+             [capabilities.omono_publish_broadsheet]\negress_label = \"public\"\nirreversible = true\napprovers = [\"tim\"]\nquorum = 1\n",
+            pubkey.to_encoded()
+        );
+        let manifest = TrustManifest::from_toml(&toml).unwrap();
+        let store = Arc::new(InMemoryQueueStore::with_items(default_demo_items(&manifest)));
+        let token = "test-bearer-token-abc".to_string();
+
+        let state = Arc::new(Mutex::new(SidecarState {
+            file_name: "trust.toml".into(),
+            toml_source: toml,
+            manifest,
+            store: store.clone(),
+            auth_token: Secret::new(token.clone()),
+            signer_keypair: kp,
+            trusted_pubkeys: vec![pubkey],
+        }));
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let st_bg = Arc::clone(&state);
+        std::thread::spawn(move || {
+            for incoming in listener.incoming().take(2) {
+                if let Ok(stream) = incoming {
+                    handle_client(stream, Arc::clone(&st_bg));
+                }
+            }
+        });
+
+        // 1. Unauthenticated POST /api/queue/approve -> 401 Unauthorized
+        let body = r#"{"id":"hold-broadsheet-01","approver":"tim"}"#;
+        let mut s1 = TcpStream::connect(addr).unwrap();
+        let req1 = format!(
+            "POST /api/queue/approve HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Length: {}\r\n\r\n{}",
+            body.len(),
+            body
+        );
+        s1.write_all(req1.as_bytes()).unwrap();
+        let mut resp1 = String::new();
+        s1.read_to_string(&mut resp1).unwrap();
+        assert!(resp1.starts_with("HTTP/1.1 401 Unauthorized"), "expected 401, got: {resp1}");
+
+        // 2. Authenticated POST /api/queue/approve -> 200 OK with real Ed25519 SignedApproval
+        let mut s2 = TcpStream::connect(addr).unwrap();
+        let req2 = format!(
+            "POST /api/queue/approve HTTP/1.1\r\nHost: 127.0.0.1\r\nAuthorization: Bearer {token}\r\nContent-Length: {}\r\n\r\n{}",
+            body.len(),
+            body
+        );
+        s2.write_all(req2.as_bytes()).unwrap();
+        let mut resp2 = String::new();
+        s2.read_to_string(&mut resp2).unwrap();
+        assert!(resp2.starts_with("HTTP/1.1 200 OK"), "expected 200, got: {resp2}");
+        let item = store.get("hold-broadsheet-01").unwrap().unwrap();
+        assert_eq!(item.status, HeldStatus::Approved);
+        assert_eq!(item.signed_approvals.len(), 1);
+        assert!(item.signed_approvals[0].signature.starts_with("ed25519sig:"));
+    }
+}
