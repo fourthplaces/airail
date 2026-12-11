@@ -9,6 +9,8 @@ mod broadsheet_refinery;
 mod dev_server;
 mod nyt_html;
 mod test_walls;
+mod unplug_html;
+mod unplug_refinery;
 
 use std::env;
 use std::fs;

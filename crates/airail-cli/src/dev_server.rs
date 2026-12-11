@@ -7,6 +7,8 @@ use std::sync::{Arc, Mutex};
 
 use crate::broadsheet_refinery;
 use crate::nyt_html::NYT_REFINERY_HTML;
+use crate::unplug_html::UNPLUG_REFINERY_HTML;
+use crate::unplug_refinery;
 use airail_core::checker::VerifiedProgram;
 use airail_core::contract::TrustContract;
 use airail_core::sha256::sha256_hex;
@@ -70,6 +72,22 @@ fn handle_client(mut stream: TcpStream, state: Arc<Mutex<ServerState>>) {
         }
         ("GET", "/nyt") => {
             send_response(&mut stream, "200 OK", "text/html; charset=utf-8", NYT_REFINERY_HTML);
+        }
+        ("GET", "/unplug") => {
+            send_response(&mut stream, "200 OK", "text/html; charset=utf-8", UNPLUG_REFINERY_HTML);
+        }
+        ("GET", p) if p.starts_with("/api/unplug/refinery") => {
+            let topic = p
+                .split("topic=")
+                .nth(1)
+                .map(|s| s.split('&').next().unwrap_or("sourdough"))
+                .unwrap_or("sourdough");
+            let payload = unplug_refinery::full_unplug_payload(topic);
+            send_response(&mut stream, "200 OK", "application/json", &payload);
+        }
+        ("POST", "/api/unplug/probe") => {
+            let payload = unplug_refinery::evaluate_unplug_probe(body);
+            send_response(&mut stream, "200 OK", "application/json", &payload);
         }
         ("GET", "/api/nyt/refinery") => {
             let payload = broadsheet_refinery::full_refinery_payload();
@@ -479,7 +497,8 @@ const SIDECAR_HTML: &str = r##"<!doctype html>
       <span class="pill green" id="contract-pill">loading contract…</span>
     </div>
     <div class="topbar-right">
-      <a href="/nyt" class="btn primary" style="text-decoration:none;">NYT Unsupervised Refinery →</a>
+      <a href="/nyt" class="btn" style="text-decoration:none;">NYT Refinery</a>
+      <a href="/unplug" class="btn primary" style="text-decoration:none;">Unplug Decision Tree →</a>
       <span class="pill" id="autonomy-pill">Earned Autonomy: 38/40 (95% · 2 runs to 30m Veto)</span>
       <label style="color:var(--muted);font-size:12px;">Signed in as:</label>
       <select id="persona" class="btn">

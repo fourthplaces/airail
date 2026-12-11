@@ -228,6 +228,7 @@ pub const NYT_REFINERY_HTML: &str = r##"<!doctype html>
     <div style="display:flex;gap:8px;align-items:center;">
       <a class="nav-link" href="/">← Tim's Curtain Sidecar</a>
       <a class="nav-link active" href="/nyt">NYT Unsupervised Refinery</a>
+      <a class="nav-link" href="/unplug">Unplug Decision Tree</a>
       <button class="btn primary" id="btn-play">▶ Watch Garbage → NYT (Auto-Refine)</button>
     </div>
   </header>

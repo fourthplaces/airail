@@ -1,0 +1,103 @@
+// Unplug Personal Broadsheet & Craft Formula Railway
+// Compiles Unplug's decision-tree + "held only by asking" rules into deterministic Air Rail gates:
+//   1. Privacy egress wall (`rootsignal` accepts `public` only — personal journal cannot leak!)
+//   2. 10-rule Unplug Decision-Tree & House-Style self-healing refinery (`on_check_fail => loop draft`)
+//   3. Durable human Change-Proposal switch (`owner_proposal`) with Earned Autonomy & reversible `undo`
+
+rail 1
+
+seal owner = human("owner") {
+  channels: ["unplug:change-proposal", "bell:space"],
+  quiet: "22:00..08:00 America/Los_Angeles",
+  max_interrupts: 2
+}
+
+seal unplug_gate = critic("unplug-decision-tree-v1") {
+  min_score: 0.96
+}
+
+seal cartographer = model("claude-fable") {
+  accepts: workspace,
+  budget: $0.60
+}
+
+seal synthesizer = model("claude-opus") {
+  accepts: workspace,
+  budget: $0.90
+}
+
+seal rootsignal = service("rootsignal") {
+  accepts: public
+}
+
+seal unplug_engine = service("unplug-engine") {
+  accepts: workspace
+}
+
+seal unplug_edition = service("unplug-edition") {
+  requires_signed_by: ["owner", "unplug_gate"],
+  accepts: workspace,
+  min_integrity: verified
+}
+
+track unplug_broadsheet(space: SpaceId, intention: Text)
+  version 1 · budget $2.50 · ttl 72h · rounds 3
+{
+  // Step 1: Lay out buckets from library/registered.json (broadsheet -> collection -> craft/rollup)
+  step plan: Draft<SitePlan> {
+    do: unplug_engine.lay_out_buckets(space, intention)
+    using: cartographer
+    cost: $0.25
+    check { shape.held_depth_and_under_rules(plan) }
+    check { shape.no_megathread_for_craft(plan, intention) }
+    check { shape.no_personal_pronouns_or_host_paths(plan) }
+    on_check_fail => loop plan
+  }
+
+  // Step 2: Gather grounded findings from Root Signal (accepts: public only)
+  step gather: Fresh<Evidence> {
+    do: rootsignal.research_buckets(plan)
+    cost: $1.00
+    check { evidence.independent_sites >= 2 }
+  }
+
+  // Step 3: Synthesize broadsheet / craft cards under deterministic Unplug rules
+  step draft: Draft<Broadsheet> {
+    do: unplug_engine.synthesize_broadsheet(plan, gather)
+    using: synthesizer
+    cost: $0.25
+    mutates: true
+    check { unplug.front_budget_max_5_and_no_todo_on_front(draft) }
+    check { unplug.once_dedup_and_headline_max_45(draft) }
+    check { unplug.writing_style_no_slop_no_emdash(draft) }
+    check { unplug.verbatim_teacher_quotes_and_prose_citations(draft, gather) }
+    undo { unplug_engine.discard_preview(draft) }
+    on_check_fail => loop draft
+  }
+
+  // Step 4: Durable Change-Proposal Switch (pauses safely across days; earns autonomy after 30 clean passes)
+  switch owner_proposal: Signed<Broadsheet, owner | unplug_gate> {
+    actors: [owner, unplug_gate]
+    on: draft
+    surface: "unplug.change_proposal_card"
+    sms_text: "Your space has a proposed layout update ready to review"
+    on_stale: merge_preserving_locks
+    graduate {
+      match_pct: 96%,
+      window: 30,
+      veto_after: 20m,
+      demote_streak: 2
+    }
+    when ship => pass
+    when revise => loop draft
+    when reject => unwind
+    when timeout => unwind
+  }
+
+  // Step 5: Mint immutable Edition (requires Signed proof + reversible rollback)
+  step mint {
+    do: unplug_edition.mint_edition(space, owner_proposal)
+    mutates: true
+    undo { unplug_edition.rollback_edition(space) }
+  }
+}
