@@ -20,6 +20,8 @@ enum TokKind {
     RBracket,
     LAngle,
     RAngle,
+    Le,        // <=
+    Ge,        // >=
     Colon,
     Comma,
     Dot,
@@ -76,8 +78,24 @@ fn tokenize(src: &str) -> Result<Vec<Tok>, Diagnostic> {
             ')' => { out.push(Tok { kind: TokKind::RParen, span }); i += 1; col += 1; }
             '[' => { out.push(Tok { kind: TokKind::LBracket, span }); i += 1; col += 1; }
             ']' => { out.push(Tok { kind: TokKind::RBracket, span }); i += 1; col += 1; }
-            '<' => { out.push(Tok { kind: TokKind::LAngle, span }); i += 1; col += 1; }
-            '>' => { out.push(Tok { kind: TokKind::RAngle, span }); i += 1; col += 1; }
+            '<' => {
+                if i + 1 < bytes.len() && bytes[i + 1] == b'=' {
+                    out.push(Tok { kind: TokKind::Le, span });
+                    i += 2; col += 2;
+                } else {
+                    out.push(Tok { kind: TokKind::LAngle, span });
+                    i += 1; col += 1;
+                }
+            }
+            '>' => {
+                if i + 1 < bytes.len() && bytes[i + 1] == b'=' {
+                    out.push(Tok { kind: TokKind::Ge, span });
+                    i += 2; col += 2;
+                } else {
+                    out.push(Tok { kind: TokKind::RAngle, span });
+                    i += 1; col += 1;
+                }
+            }
             ':' => { out.push(Tok { kind: TokKind::Colon, span }); i += 1; col += 1; }
             ',' => { out.push(Tok { kind: TokKind::Comma, span }); i += 1; col += 1; }
             '.' => { out.push(Tok { kind: TokKind::Dot, span }); i += 1; col += 1; }
@@ -111,12 +129,15 @@ fn tokenize(src: &str) -> Result<Vec<Tok>, Diagnostic> {
                 while i < bytes.len() && bytes[i] != b'"' {
                     if bytes[i] == b'\\' && i + 1 < bytes.len() {
                         i += 1; col += 1;
-                        s.push(bytes[i] as char);
+                        let ch_esc = src[i..].chars().next().unwrap();
+                        s.push(ch_esc);
+                        i += ch_esc.len_utf8(); col += 1;
                     } else {
-                        if bytes[i] == b'\n' { line += 1; col = 0; }
-                        s.push(bytes[i] as char);
+                        let ch_u = src[i..].chars().next().unwrap();
+                        if ch_u == '\n' { line += 1; col = 0; }
+                        s.push(ch_u);
+                        i += ch_u.len_utf8(); col += 1;
                     }
-                    i += 1; col += 1;
                 }
                 if i >= bytes.len() {
                     return Err(Diagnostic {
@@ -371,6 +392,8 @@ impl Parser {
                 TokKind::RBracket => parts.push("]".into()),
                 TokKind::LAngle => parts.push("<".into()),
                 TokKind::RAngle => parts.push(">".into()),
+                TokKind::Le => parts.push("<=".into()),
+                TokKind::Ge => parts.push(">=".into()),
                 TokKind::Colon => parts.push(":".into()),
                 TokKind::Comma => parts.push(",".into()),
                 TokKind::Dot => parts.push(".".into()),
@@ -592,6 +615,7 @@ impl Parser {
 
         let mut imports = Vec::new();
         let mut seals = Vec::new();
+        let mut contracts = Vec::new();
         let mut tracks = Vec::new();
 
         while self.peek().kind != TokKind::Eof {
@@ -603,6 +627,8 @@ impl Parser {
                 imports.push(path);
             } else if self.is_ident("seal") {
                 seals.push(self.parse_seal()?);
+            } else if self.is_ident("contract") {
+                contracts.push(self.parse_contract()?);
             } else if self.is_ident("track") {
                 tracks.push(self.parse_track()?);
             } else {
@@ -610,13 +636,177 @@ impl Parser {
                 return Err(Diagnostic {
                     code: "E017",
                     message: format!("unexpected top-level token {:?}", t.kind),
-                    hint: Some("expected `import`, `seal`, or `track`".into()),
+                    hint: Some("expected `import`, `seal`, `contract`, or `track`".into()),
                     span: t.span,
                 });
             }
         }
 
-        Ok(Program { role, rail_version, imports, seals, tracks })
+        Ok(Program { role, rail_version, imports, seals, contracts, tracks })
+    }
+
+    fn parse_dotted_path(&mut self) -> Result<Vec<String>, Diagnostic> {
+        let mut parts = vec![self.expect_ident("path segment")?.0];
+        while self.peek().kind == TokKind::Dot {
+            self.bump();
+            parts.push(self.expect_ident("path segment")?.0);
+        }
+        Ok(parts)
+    }
+
+    fn parse_usize_tok(&mut self, ctx: &str) -> Result<usize, Diagnostic> {
+        let t = self.bump();
+        match t.kind {
+            TokKind::Num(n) => n.trim_end_matches('%').parse::<usize>().map_err(|_| Diagnostic {
+                code: "E012",
+                message: format!("expected integer for {ctx}, found `{n}`"),
+                hint: None,
+                span: t.span,
+            }),
+            _ => Err(Diagnostic {
+                code: "E012",
+                message: format!("expected integer for {ctx}"),
+                hint: None,
+                span: t.span,
+            }),
+        }
+    }
+
+    fn parse_contract(&mut self) -> Result<ContractDecl, Diagnostic> {
+        let span = self.bump().span; // `contract`
+        let (name, _) = self.expect_ident("contract name")?;
+        let params = self.parse_params()?;
+        self.expect_tok(TokKind::LBrace, "`{`")?;
+        let mut rules = Vec::new();
+
+        while self.peek().kind != TokKind::RBrace && self.peek().kind != TokKind::Eof {
+            let (kw, rspan) = self.expect_ident("contract rule")?;
+            match kw.as_str() {
+                "ground" => {
+                    let target = self.parse_dotted_path()?;
+                    if !self.eat_ident("in") {
+                        return Err(Diagnostic {
+                            code: "E022",
+                            message: "expected `in <source_param>` after `ground <path>`".into(),
+                            hint: Some("example: `ground out.prose in src by citation`".into()),
+                            span: self.peek().span,
+                        });
+                    }
+                    let (source_param, _) = self.expect_ident("source parameter")?;
+                    if !self.eat_ident("by") {
+                        return Err(Diagnostic {
+                            code: "E022",
+                            message: "expected `by citation|verbatim|cited_source` in `ground` rule".into(),
+                            hint: None,
+                            span: self.peek().span,
+                        });
+                    }
+                    let (mstr, mspan) = self.expect_ident("grounding mode")?;
+                    let mode = match mstr.as_str() {
+                        "citation" => GroundMode::Citation,
+                        "verbatim" => GroundMode::Verbatim,
+                        "cited_source" => GroundMode::CitedSource,
+                        other => {
+                            return Err(self.unknown_field(
+                                "ground mode",
+                                other,
+                                "citation, verbatim, cited_source",
+                                mspan,
+                            ));
+                        }
+                    };
+                    rules.push(ContractRule::Ground { target, source_param, mode, span: rspan });
+                }
+                "require" => {
+                    if self.eat_ident("distinct") {
+                        self.expect_tok(TokKind::LParen, "`(`")?;
+                        let path = self.parse_dotted_path()?;
+                        self.expect_tok(TokKind::RParen, "`)`")?;
+                        self.expect_tok(TokKind::Ge, "`>=`")?;
+                        let min = self.parse_usize_tok("distinct minimum")?;
+                        rules.push(ContractRule::RequireDistinct { path, min, span: rspan });
+                    } else if self.eat_ident("unique") {
+                        self.expect_tok(TokKind::LParen, "`(`")?;
+                        let path = self.parse_dotted_path()?;
+                        self.expect_tok(TokKind::RParen, "`)`")?;
+                        rules.push(ContractRule::RequireUnique { path, span: rspan });
+                    } else {
+                        let path = self.parse_dotted_path()?;
+                        self.expect_tok(TokKind::Le, "`<=`")?;
+                        let max = self.parse_usize_tok("max count")?;
+                        rules.push(ContractRule::RequireMaxLen { path, max, span: rspan });
+                    }
+                }
+                "forbid" => {
+                    let path = self.parse_dotted_path()?;
+                    if self.eat_ident("matches") {
+                        let banned = self.parse_str_list()?;
+                        rules.push(ContractRule::ForbidMatches { path, banned, span: rspan });
+                    } else {
+                        self.expect_tok(TokKind::RAngle, "`>`")?;
+                        let max = self.parse_usize_tok("forbid max length")?;
+                        rules.push(ContractRule::ForbidMaxLen { path, max, span: rspan });
+                    }
+                }
+                "stable" => {
+                    let path = self.parse_dotted_path()?;
+                    if !self.eat_ident("drift") {
+                        return Err(Diagnostic {
+                            code: "E022",
+                            message: "expected `drift <= N%` in `stable` rule".into(),
+                            hint: Some("example: `stable out.sections.name drift <= 20% against prev`".into()),
+                            span: self.peek().span,
+                        });
+                    }
+                    self.expect_tok(TokKind::Le, "`<=`")?;
+                    let max_drift_pct = self.parse_usize_tok("drift percent")? as u32;
+                    if !self.eat_ident("against") {
+                        return Err(Diagnostic {
+                            code: "E022",
+                            message: "expected `against <prev_param>` in `stable` rule".into(),
+                            hint: None,
+                            span: self.peek().span,
+                        });
+                    }
+                    let (against_param, _) = self.expect_ident("previous state param")?;
+                    rules.push(ContractRule::Stable { path, max_drift_pct, against_param, span: rspan });
+                }
+                "freeze" => {
+                    let path = self.parse_dotted_path()?;
+                    if !self.eat_ident("against") {
+                        return Err(Diagnostic {
+                            code: "E022",
+                            message: "expected `against <prev_param>` in `freeze` rule".into(),
+                            hint: Some("example: `freeze out.writeups against prev`".into()),
+                            span: self.peek().span,
+                        });
+                    }
+                    let (against_param, _) = self.expect_ident("previous state param")?;
+                    rules.push(ContractRule::Freeze { path, against_param, span: rspan });
+                }
+                other => {
+                    return Err(self.unknown_field(
+                        "contract",
+                        other,
+                        "ground, require, forbid, stable, freeze",
+                        rspan,
+                    ));
+                }
+            }
+            if self.peek().kind == TokKind::Comma {
+                self.bump();
+            }
+        }
+        self.expect_tok(TokKind::RBrace, "`}`")?;
+        if rules.is_empty() {
+            return Err(Diagnostic {
+                code: "E606",
+                message: format!("empty `contract {name}` is forbidden"),
+                hint: Some("declare at least one `ground`, `require`, `forbid`, `stable`, or `freeze` rule".into()),
+                span,
+            });
+        }
+        Ok(ContractDecl { name, params, rules, span })
     }
 
     fn parse_seal(&mut self) -> Result<SealDecl, Diagnostic> {
@@ -944,6 +1134,7 @@ impl Parser {
         let mut using_seal = None;
         let mut auth_secret = None;
         let mut checks = Vec::new();
+        let mut satisfies = Vec::new();
         let mut undo = None;
         let mut on_check_fail_loop = None;
         let mut explicit_mutates = None;
@@ -1021,6 +1212,20 @@ impl Parser {
                     }
                     checks.push(body);
                 }
+                "satisfies" => {
+                    self.expect_tok(TokKind::Colon, "`:`")?;
+                    let (cname, cspan) = self.expect_ident("contract name")?;
+                    self.expect_tok(TokKind::LParen, "`(`")?;
+                    let mut args = Vec::new();
+                    while self.peek().kind != TokKind::RParen && self.peek().kind != TokKind::Eof {
+                        args.push(self.expect_ident("contract arg")?.0);
+                        if self.peek().kind == TokKind::Comma {
+                            self.bump();
+                        }
+                    }
+                    self.expect_tok(TokKind::RParen, "`)`")?;
+                    satisfies.push(SatisfiesCall { contract: cname, args, span: cspan });
+                }
                 "undo" => {
                     undo = Some(self.parse_undo_block()?);
                 }
@@ -1033,7 +1238,7 @@ impl Parser {
                     return Err(self.unknown_field(
                         "step",
                         other,
-                        "do, using, auth, cost, mutates, sanitizer, requires_signed_by, check, undo, on_check_fail",
+                        "do, using, auth, cost, mutates, sanitizer, requires_signed_by, check, satisfies, undo, on_check_fail",
                         kspan,
                     ));
                 }
@@ -1051,6 +1256,7 @@ impl Parser {
             using_seal,
             auth_secret,
             checks,
+            satisfies,
             undo,
             on_check_fail_loop,
             explicit_mutates,

@@ -244,6 +244,53 @@ fn check_internal(
         .map(|s| (s.name.clone(), s))
         .collect();
 
+    // Validate `contract` declarations (E103 duplicate, E610 unknown parameter reference)
+    let mut contracts_map: BTreeMap<String, &ContractDecl> = BTreeMap::new();
+    for c in &program.contracts {
+        if contracts_map.insert(c.name.clone(), c).is_some() {
+            errors.push(Diagnostic {
+                code: "E103",
+                message: format!("duplicate contract `{}`", c.name),
+                hint: None,
+                span: c.span,
+            });
+        }
+        let param_names: BTreeSet<&str> = c.params.iter().map(|p| p.name.as_str()).collect();
+        let mut check_param = |p: &str, span: Span| {
+            if !param_names.contains(p) {
+                errors.push(Diagnostic {
+                    code: "E610",
+                    message: format!("contract `{}` references unknown parameter `{p}`", c.name),
+                    hint: Some(format!(
+                        "declared parameters: {}",
+                        param_names.iter().copied().collect::<Vec<_>>().join(", ")
+                    )),
+                    span,
+                });
+            }
+        };
+        for rule in &c.rules {
+            match rule {
+                ContractRule::Ground { target, source_param, span, .. } => {
+                    if let Some(root) = target.first() { check_param(root, *span); }
+                    check_param(source_param, *span);
+                }
+                ContractRule::RequireDistinct { path, span, .. }
+                | ContractRule::RequireMaxLen { path, span, .. }
+                | ContractRule::RequireUnique { path, span }
+                | ContractRule::ForbidMaxLen { path, span, .. }
+                | ContractRule::ForbidMatches { path, span, .. } => {
+                    if let Some(root) = path.first() { check_param(root, *span); }
+                }
+                ContractRule::Stable { path, against_param, span, .. }
+                | ContractRule::Freeze { path, against_param, span } => {
+                    if let Some(root) = path.first() { check_param(root, *span); }
+                    check_param(against_param, *span);
+                }
+            }
+        }
+    }
+
     for track in &program.tracks {
         if !seen_tracks.insert(track.name.clone()) {
             errors.push(Diagnostic {
@@ -585,6 +632,49 @@ fn check_internal(
                                         hint: Some(format!("use `undo {{ {}.{expected_undo}(...) }}`", step.service)),
                                         span: undo.span,
                                     });
+                                }
+                            }
+                        }
+                    }
+
+                    // Validate `satisfies: Contract(args...)` bindings (E607/E608/E609)
+                    for sat in &step.satisfies {
+                        match contracts_map.get(&sat.contract) {
+                            None => errors.push(Diagnostic {
+                                code: "E607",
+                                message: format!(
+                                    "step `{}` references unknown contract `{}`",
+                                    step.name, sat.contract
+                                ),
+                                hint: Some("declare `contract <Name>(...) { ... }` at top level".into()),
+                                span: sat.span,
+                            }),
+                            Some(cdecl) => {
+                                if sat.args.len() != cdecl.params.len() {
+                                    errors.push(Diagnostic {
+                                        code: "E608",
+                                        message: format!(
+                                            "contract `{}` expects {} argument(s), got {}",
+                                            cdecl.name,
+                                            cdecl.params.len(),
+                                            sat.args.len()
+                                        ),
+                                        hint: None,
+                                        span: sat.span,
+                                    });
+                                }
+                                for a in &sat.args {
+                                    if a != &step.name && !env.contains_key(a) {
+                                        errors.push(Diagnostic {
+                                            code: "E609",
+                                            message: format!(
+                                                "`satisfies: {}(...)` on step `{}` passes unknown value `{a}`",
+                                                cdecl.name, step.name
+                                            ),
+                                            hint: Some("pass this step's output, a track param, or a prior step".into()),
+                                            span: sat.span,
+                                        });
+                                    }
                                 }
                             }
                         }

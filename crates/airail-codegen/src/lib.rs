@@ -4,6 +4,8 @@
 
 use std::fmt::Write;
 
+pub mod contracts;
+
 use airail_core::ast::*;
 use airail_core::checker::VerifiedProgram;
 use airail_core::contract::TrustContract;
@@ -238,6 +240,10 @@ pub fn emit_rust(vp: &VerifiedProgram, contract: &TrustContract) -> String {
         let _ = writeln!(&mut out, "}}\n");
     }
 
+    if !vp.program.contracts.is_empty() {
+        out.push_str(&contracts::emit_rust_contracts(&vp.program.contracts));
+    }
+
     out
 }
 
@@ -300,6 +306,10 @@ pub fn emit_typescript(vp: &VerifiedProgram, contract: &TrustContract) -> String
                 let _ = writeln!(&mut out, "}}\n");
             }
         }
+    }
+
+    if !vp.program.contracts.is_empty() {
+        out.push_str(&contracts::emit_ts_contracts(&vp.program.contracts));
     }
 
     out

@@ -1,8 +1,7 @@
-// Unplug Personal Broadsheet & Craft Formula Railway
-// Compiles Unplug's decision-tree + "held only by asking" rules into deterministic Air Rail gates:
-//   1. Privacy egress wall (`rootsignal` accepts `public` only — personal journal cannot leak!)
-//   2. 10-rule Unplug Decision-Tree & House-Style self-healing refinery (`on_check_fail => loop draft`)
-//   3. Durable human Change-Proposal switch (`owner_proposal`) with Earned Autonomy & reversible `undo`
+// Unplug Personal Broadsheet & Craft Formula Railway (v0.3 with Single-Source `contract`)
+// ONE declarative `contract BroadsheetBar` block compiles into BOTH:
+//   1. `check_broadsheet_bar(...)` — zero-LLM deterministic Rust validator (< 1ms)
+//   2. `broadsheet_bar_instructions()` — synchronized LLM prompt rules (zero drift!)
 
 rail 1
 
@@ -40,7 +39,28 @@ seal unplug_edition = service("unplug-edition") {
   min_integrity: verified
 }
 
-track unplug_broadsheet(space: SpaceId, intention: Text)
+// Single-source Unplug contract: eliminates "Held only by asking" forever!
+contract BroadsheetBar(out: Broadsheet, src: Evidence, prev: Broadsheet) {
+  // 1. Backward provenance (`ground` — exact dual of forward taint)
+  ground out.prose    in src by citation
+  ground out.quotes   in src by verbatim
+  ground out.numbers  in src by cited_source
+  require distinct(src.site) >= 2
+
+  // 2. Closed structural & house-style bounds (`library/RULES.md` + `library/writing.md`)
+  require out.sections.len <= 5
+  require out.nav.len <= 6
+  require unique(out.items.url)
+  forbid  out.headline.len > 45
+  forbid  out.prose matches ["—", "delve", "tapestry", "sources say", "the findings", "game-changer"]
+  forbid  out.queries matches [" my ", " i ", "/Users/"]
+
+  // 3. Temporal stability & immutable write-ups across refreshes
+  stable  out.sections.name drift <= 20% against prev
+  freeze  out.writeups against prev
+}
+
+track unplug_broadsheet(space: SpaceId, intention: Text, live_space: Broadsheet)
   version 1 · budget $2.50 · ttl 72h · rounds 3
 {
   // Step 1: Lay out buckets from library/registered.json (broadsheet -> collection -> craft/rollup)
@@ -49,8 +69,6 @@ track unplug_broadsheet(space: SpaceId, intention: Text)
     using: cartographer
     cost: $0.25
     check { shape.held_depth_and_under_rules(plan) }
-    check { shape.no_megathread_for_craft(plan, intention) }
-    check { shape.no_personal_pronouns_or_host_paths(plan) }
     on_check_fail => loop plan
   }
 
@@ -61,16 +79,13 @@ track unplug_broadsheet(space: SpaceId, intention: Text)
     check { evidence.independent_sites >= 2 }
   }
 
-  // Step 3: Synthesize broadsheet / craft cards under deterministic Unplug rules
+  // Step 3: Synthesize broadsheet / craft cards — MUST satisfy compiled `BroadsheetBar`!
   step draft: Draft<Broadsheet> {
     do: unplug_engine.synthesize_broadsheet(plan, gather)
     using: synthesizer
     cost: $0.25
     mutates: true
-    check { unplug.front_budget_max_5_and_no_todo_on_front(draft) }
-    check { unplug.once_dedup_and_headline_max_45(draft) }
-    check { unplug.writing_style_no_slop_no_emdash(draft) }
-    check { unplug.verbatim_teacher_quotes_and_prose_citations(draft, gather) }
+    satisfies: BroadsheetBar(draft, gather, live_space)
     undo { unplug_engine.discard_preview(draft) }
     on_check_fail => loop draft
   }

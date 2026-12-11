@@ -255,6 +255,83 @@ pub struct UndoCall {
     pub span: Span,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum GroundMode {
+    Citation,
+    Verbatim,
+    CitedSource,
+}
+
+impl GroundMode {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Citation => "citation",
+            Self::Verbatim => "verbatim",
+            Self::CitedSource => "cited_source",
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ContractRule {
+    Ground {
+        target: Vec<String>,
+        source_param: String,
+        mode: GroundMode,
+        span: Span,
+    },
+    RequireDistinct {
+        path: Vec<String>,
+        min: usize,
+        span: Span,
+    },
+    RequireMaxLen {
+        path: Vec<String>,
+        max: usize,
+        span: Span,
+    },
+    RequireUnique {
+        path: Vec<String>,
+        span: Span,
+    },
+    ForbidMaxLen {
+        path: Vec<String>,
+        max: usize,
+        span: Span,
+    },
+    ForbidMatches {
+        path: Vec<String>,
+        banned: Vec<String>,
+        span: Span,
+    },
+    Stable {
+        path: Vec<String>,
+        max_drift_pct: u32,
+        against_param: String,
+        span: Span,
+    },
+    Freeze {
+        path: Vec<String>,
+        against_param: String,
+        span: Span,
+    },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ContractDecl {
+    pub name: String,
+    pub params: Vec<Param>,
+    pub rules: Vec<ContractRule>,
+    pub span: Span,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SatisfiesCall {
+    pub contract: String,
+    pub args: Vec<String>,
+    pub span: Span,
+}
+
 /// Atom 3: Two-Variant Durable Node (`Step` | `Park`).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Node {
@@ -288,6 +365,7 @@ pub struct StepNode {
     pub using_seal: Option<String>,
     pub auth_secret: Option<String>,
     pub checks: Vec<String>,
+    pub satisfies: Vec<SatisfiesCall>,
     pub undo: Option<UndoCall>,
     pub on_check_fail_loop: Option<String>,
     /// Tracks whether the source explicitly set these (banned in AI track mode when catalog is authoritative!)
@@ -371,6 +449,7 @@ pub struct Program {
     pub rail_version: u32,
     pub imports: Vec<String>,
     pub seals: Vec<SealDecl>,
+    pub contracts: Vec<ContractDecl>,
     pub tracks: Vec<TrackDecl>,
 }
 
