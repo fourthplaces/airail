@@ -1,0 +1,5 @@
+# trust.lock — Passkey-signed Trust Contract (DO NOT EDIT BY HAND)
+signer=craig
+digest=sha256:fea99910a38170e14ee0043483357a45d81f9440b176f050b2d9347bfcf2b0f1
+signature=pk1:e1b0d6e4b2f1737bb0cd5a8a55ea299df445ed450266cf9b7c9e544c11864621
+canonical={"version":1,"workflow":"mothership-autonomous-agent","max_budget_micro_usd":5000000,"stratified_audit_pct":10,"allowed_declassify_sites":0,"capabilities":{"git_push_or_deploy":{"egress_label":"public","irreversible":true,"approvers":["craig"],"quorum":1,"channels":["sidecar:curtain","sms:immediate"],"ttl":"24h","max_call_micro_usd":0},"workspace_edit":{"egress_label":"workspace","irreversible":false,"approvers":[],"quorum":1,"channels":[],"max_call_micro_usd":1000000}},"fence":{"fail_closed":true,"rw_paths":["./workspace"],"hide_globs":[".env",".env.*","*.key","*.pem"],"forbid_paths":["$HOME/.ssh","$HOME/Documents","$HOME/Library/Keychains","/Volumes"],"allow_domains":["api.github.com","crates.io"],"deny_desktop":["clipboard","screen_capture","accessibility"]}}

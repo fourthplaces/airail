@@ -1,52 +1,26 @@
-//! The single `rail` CLI binary (v0.2 Hardened):
-//!   rail check <file.rail> [--catalog <host.catalog.rail>]
-//!   rail sign  <file.rail> [--catalog <host.catalog.rail>]
-//!   rail sim   <file.rail> [--catalog <host.catalog.rail>] [--scenarios 1000] [--seed 42]
-//!   rail build <file.rail> [--catalog <host.catalog.rail>] [--out generated/]
-//!   rail dev   <file.rail> [--catalog <host.catalog.rail>] [--port 4180]
+//! The `airail` CLI — 5 sharp commands (zero custom DSL parser!):
+//!   airail check      <trust.toml> [--lock <trust.lock>]
+//!   airail sign       <trust.toml> [--lock <trust.lock>] [--signer <name>]
+//!   airail test-walls <trust.toml>
+//!   airail audit      <dir-of-pages-json>
+//!   airail dev        <trust.toml> [--port 4180]
 
-mod broadsheet_refinery;
-mod dev_server;
-mod nyt_html;
-mod test_walls;
-mod unplug_html;
-mod unplug_refinery;
-
+use std::collections::BTreeMap;
 use std::env;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
-use airail_codegen::emit_all;
-use airail_core::{compile, compile_with_catalog};
-use airail_core::contract::{ContractDiffStatus, TrustContract};
-use airail_core::migrate::analyze_migration;
-use airail_sim::verify::verify_exhaustive;
-use airail_sim::{run_simulation, SimConfig};
+use airail_gate::{bar, RatchetVerdict, TrustManifest};
 
-fn lock_path_for(rail_file: &Path) -> PathBuf {
-    let mut p = rail_file.to_path_buf();
-    let stem = rail_file
-        .file_stem()
-        .and_then(|s| s.to_str())
-        .unwrap_or("rail");
-    p.set_file_name(format!("{stem}.contract.lock"));
+const DEFAULT_DEMO_SECRET: &str = "airail-local-operator-key-set-AIRAIL_OPERATOR_KEY-in-ci";
+
+fn default_lock_path(toml_path: &Path) -> PathBuf {
+    let mut p = toml_path.to_path_buf();
+    let stem = toml_path.file_stem().and_then(|s| s.to_str()).unwrap_or("trust");
+    let clean = stem.strip_suffix(".trust").unwrap_or(stem);
+    p.set_file_name(format!("{clean}.trust.lock"));
     p
-}
-
-fn usage() {
-    eprintln!(
-        "Air Rail (`rail`) v0.2.0 (Hardened)\n\
-         Usage:\n\
-         \x20 rail check      <file.rail> [--catalog <c.rail>]  Parse, proof-typecheck, 6-line Trust Contract & diff lockfile\n\
-         \x20 rail sign       <file.rail> [--catalog <c.rail>]  Sign and write tamper-checked <name>.contract.lock\n\
-         \x20 rail verify     <file.rail> [--catalog <c.rail>]  Exhaustive BFS state-space proof (100% reachable states)\n\
-         \x20 rail migrate    <v1.rail>   <v2.rail>             Prove zero-ReplayMismatch migration for parked multi-day runs\n\
-         \x20 rail test-walls <file.rail>                       Run REAL live macOS sandbox-exec kernel wall canary probes\n\
-         \x20 rail sim        <file.rail> [--scenarios N]       Run seeded state-machine simulation\n\
-         \x20 rail build      <file.rail> [--out <dir>]         Emit Rust, TypeScript, Paperclip (.pc), and Seatbelt (.sb)\n\
-         \x20 rail dev        <file.rail> [--port 4180]         Launch live Air Rail Sidecar (Tim's Curtain + QA Pool + Sim)"
-    );
 }
 
 fn find_flag(args: &[String], flag: &str) -> Option<String> {
@@ -60,247 +34,187 @@ fn find_flag(args: &[String], flag: &str) -> Option<String> {
     None
 }
 
+fn usage() {
+    eprintln!(
+        "airail v0.2 — Trust Boundaries, Human-in-the-Loop Sidecar & macOS Fences\n\
+         Usage:\n\
+         \x20 airail check      <trust.toml> [--lock <file>]                  Validate trust.toml & diff against signed lock\n\
+         \x20 airail sign       <trust.toml> [--lock <file>] [--signer name]  Sign tamper-checked trust.lock\n\
+         \x20 airail test-walls <trust.toml>                                  Run 7 live macOS sandbox-exec kernel canary probes\n\
+         \x20 airail audit      <dir>                                         Measure calibrated bar flags over historical *.pages.json\n\
+         \x20 airail dev        <trust.toml> [--port 4180]                    Launch live Human-in-the-Loop Sidecar UI"
+    );
+}
+
+fn operator_secret() -> String {
+    env::var("AIRAIL_OPERATOR_KEY").unwrap_or_else(|_| DEFAULT_DEMO_SECRET.to_string())
+}
+
 fn main() -> ExitCode {
     let args: Vec<String> = env::args().collect();
     if args.len() < 3 {
         usage();
         return ExitCode::from(2);
     }
-    let cmd = args[1].as_str();
-    let file = PathBuf::from(&args[2]);
-    let catalog_path = find_flag(&args, "--catalog").map(PathBuf::from);
 
-    let src = match fs::read_to_string(&file) {
-        Ok(s) => s,
-        Err(e) => {
-            eprintln!("error: failed to read `{}`: {e}", file.display());
-            return ExitCode::from(1);
-        }
-    };
-
-    let compiled = if let Some(cat_p) = &catalog_path {
-        let cat_src = match fs::read_to_string(cat_p) {
-            Ok(s) => s,
-            Err(e) => {
-                eprintln!("error: failed to read catalog `{}`: {e}", cat_p.display());
-                return ExitCode::from(1);
-            }
-        };
-        compile_with_catalog(&cat_src, &src)
-    } else {
-        compile(&src)
-    };
-
-    let verified = match compiled {
-        Ok(v) => v,
-        Err(errs) => {
-            eprintln!(
-                "AIR RAIL COMPILE FAILED ({} error{}) in `{}`:\n",
-                errs.len(),
-                if errs.len() == 1 { "" } else { "s" },
-                file.display()
-            );
-            for e in errs {
-                eprintln!("  {e}\n");
-            }
-            return ExitCode::from(1);
-        }
-    };
-
-    let contract = TrustContract::from_verified(&verified);
-
-    match cmd {
+    match args[1].as_str() {
         "check" => {
-            println!("{}\n", contract.render_six_line_card());
-            let lock_path = lock_path_for(&file);
-            if lock_path.exists() {
-                match fs::read_to_string(&lock_path) {
-                    Ok(lock_src) => match TrustContract::parse_lockfile(&lock_src) {
-                        Ok(locked) => match contract.diff_against(&locked) {
-                            ContractDiffStatus::Identical => {
-                                println!("LOCKFILE: MATCH ({}) — zero-nag deploy allowed.", lock_path.display());
-                            }
-                            ContractDiffStatus::Tightened(notes) => {
-                                println!("LOCKFILE: TIGHTENED ({}) — zero-nag deploy allowed:", lock_path.display());
-                                for n in notes {
-                                    println!("  {n}");
-                                }
-                            }
-                            ContractDiffStatus::Escalated(notes) => {
-                                eprintln!(
-                                    "LOCKFILE: CONTRACT ESCALATION DETECTED against `{}` (requires Passkey re-sign!):",
-                                    lock_path.display()
-                                );
-                                for n in notes {
-                                    eprintln!("  {n}");
-                                }
-                                eprintln!("\nRun `rail sign {}` to approve.", file.display());
-                                return ExitCode::from(3);
-                            }
-                        },
-                        Err(tamper_err) => {
-                            eprintln!("LOCKFILE ERROR ({}): {tamper_err}", lock_path.display());
-                            return ExitCode::from(4);
-                        }
-                    },
-                    Err(e) => {
-                        eprintln!("error: failed to read `{}`: {e}", lock_path.display());
-                        return ExitCode::from(1);
-                    }
-                }
-            } else {
+            let toml_path = PathBuf::from(&args[2]);
+            let lock_path = find_flag(&args, "--lock")
+                .map(PathBuf::from)
+                .unwrap_or_else(|| default_lock_path(&toml_path));
+            let toml_src = match fs::read_to_string(&toml_path) {
+                Ok(s) => s,
+                Err(e) => { eprintln!("error: failed to read `{}`: {e}", toml_path.display()); return ExitCode::from(1); }
+            };
+            let manifest = match TrustManifest::from_toml(&toml_src) {
+                Ok(m) => m,
+                Err(e) => { eprintln!("ERROR: {e}"); return ExitCode::from(1); }
+            };
+            println!("{}\n", manifest.render_summary_card());
+
+            if !lock_path.exists() {
                 println!(
-                    "LOCKFILE: UNSIGNED (no `{}` yet). Run `rail sign {}` after reviewing.",
+                    "LOCKFILE: UNSIGNED (no `{}`). Run `airail sign {}` after reviewing.",
                     lock_path.display(),
-                    file.display()
+                    toml_path.display()
                 );
+                return ExitCode::SUCCESS;
             }
-            ExitCode::SUCCESS
+            let lock_src = match fs::read_to_string(&lock_path) {
+                Ok(s) => s,
+                Err(e) => { eprintln!("error: failed to read `{}`: {e}", lock_path.display()); return ExitCode::from(1); }
+            };
+            let (locked, _signer) = match TrustManifest::parse_lockfile(&lock_src, Some(&operator_secret())) {
+                Ok(x) => x,
+                Err(e) => { eprintln!("LOCKFILE ERROR ({}): {e}", lock_path.display()); return ExitCode::from(4); }
+            };
+            print!("{}", manifest.render_plain_english_diff(&locked));
+            match manifest.diff_against(&locked) {
+                RatchetVerdict::Widened(_) => ExitCode::from(3),
+                _ => ExitCode::SUCCESS,
+            }
         }
 
         "sign" => {
-            let lock_path = lock_path_for(&file);
-            println!("{}\n", contract.render_six_line_card());
-            if let Err(e) = fs::write(&lock_path, contract.to_lockfile()) {
+            let toml_path = PathBuf::from(&args[2]);
+            let lock_path = find_flag(&args, "--lock")
+                .map(PathBuf::from)
+                .unwrap_or_else(|| default_lock_path(&toml_path));
+            let signer = find_flag(&args, "--signer").unwrap_or_else(|| "craig".to_string());
+            let toml_src = match fs::read_to_string(&toml_path) {
+                Ok(s) => s,
+                Err(e) => { eprintln!("error: failed to read `{}`: {e}", toml_path.display()); return ExitCode::from(1); }
+            };
+            let manifest = match TrustManifest::from_toml(&toml_src) {
+                Ok(m) => m,
+                Err(e) => { eprintln!("ERROR: {e}"); return ExitCode::from(1); }
+            };
+            println!("{}\n", manifest.render_summary_card());
+            let lock = manifest.to_lockfile(&signer, &operator_secret());
+            if let Err(e) = fs::write(&lock_path, lock) {
                 eprintln!("error: failed to write `{}`: {e}", lock_path.display());
                 return ExitCode::from(1);
             }
-            println!("SIGNED: wrote `{}` (sha256:{}).", lock_path.display(), &contract.digest[..12]);
+            println!(
+                "SIGNED: wrote `{}` by `{signer}` (sha256:{}).",
+                lock_path.display(),
+                &manifest.digest()[..12]
+            );
             ExitCode::SUCCESS
         }
 
-        "verify" => {
-            let report = verify_exhaustive(&verified);
-            print!("{}", report.render_summary());
-            if report.all_proven() {
-                ExitCode::SUCCESS
-            } else {
-                ExitCode::from(1)
-            }
-        }
-
-        "migrate" => {
-            if args.len() < 4 {
-                eprintln!("error: `rail migrate` requires `<v1.rail> <v2.rail>`");
-                return ExitCode::from(2);
-            }
-            let file_v2 = PathBuf::from(&args[3]);
-            let src_v2 = match fs::read_to_string(&file_v2) {
+        "test-walls" => {
+            let toml_path = PathBuf::from(&args[2]);
+            let toml_src = match fs::read_to_string(&toml_path) {
                 Ok(s) => s,
-                Err(e) => {
-                    eprintln!("error: failed to read `{}`: {e}", file_v2.display());
-                    return ExitCode::from(1);
-                }
+                Err(e) => { eprintln!("error: failed to read `{}`: {e}", toml_path.display()); return ExitCode::from(1); }
             };
-            let verified_v2 = match compile(&src_v2) {
-                Ok(v) => v,
-                Err(errs) => {
-                    eprintln!("AIR RAIL COMPILE FAILED in `{}`:", file_v2.display());
-                    for e in errs {
-                        eprintln!("  {e}");
+            let manifest = match TrustManifest::from_toml(&toml_src) {
+                Ok(m) => m,
+                Err(e) => { eprintln!("ERROR: {e}"); return ExitCode::from(1); }
+            };
+            match airail_fence::run_live_wall_tests(&manifest) {
+                Ok(true) => ExitCode::SUCCESS,
+                Ok(false) => ExitCode::from(1),
+                Err(e) => { eprintln!("error: {e}"); ExitCode::from(1) }
+            }
+        }
+
+        "audit" => {
+            let dir = Path::new(&args[2]);
+            let mut entries: Vec<_> = match fs::read_dir(dir) {
+                Ok(rd) => rd
+                    .filter_map(|e| e.ok().map(|e| e.path()))
+                    .filter(|p| p.file_name().and_then(|n| n.to_str()).is_some_and(|n| n.ends_with(".pages.json")))
+                    .collect(),
+                Err(e) => { eprintln!("error: failed to read dir `{}`: {e}", dir.display()); return ExitCode::from(1); }
+            };
+            entries.sort();
+
+            let mut real_sites = 0usize;
+            let mut real_pages = 0usize;
+            let mut flagged_pages = 0usize;
+            let mut by_rule: BTreeMap<&'static str, usize> = BTreeMap::new();
+            let mut samples = Vec::new();
+
+            for path in entries {
+                let Ok(raw) = fs::read_to_string(&path) else { continue };
+                let Ok(v) = serde_json::from_str::<serde_json::Value>(&raw) else { continue };
+                if v["made_up"].as_bool() == Some(true) {
+                    continue;
+                }
+                real_sites += 1;
+                let fname = path.file_name().unwrap().to_string_lossy().to_string();
+                let pages: Vec<&serde_json::Value> = match &v["pages"] {
+                    serde_json::Value::Array(a) => a.iter().collect(),
+                    serde_json::Value::Object(m) => m.values().collect(),
+                    _ => vec![],
+                };
+                for p in pages {
+                    real_pages += 1;
+                    let flags = bar::audit_broadsheet_page(&fname, p);
+                    if !flags.is_empty() {
+                        flagged_pages += 1;
+                        for f in flags {
+                            *by_rule.entry(f.rule).or_default() += 1;
+                            if samples.len() < 12 {
+                                samples.push(format!("  [{}] {}:{} -> {}", f.rule, f.site, f.page, f.detail));
+                            }
+                        }
                     }
-                    return ExitCode::from(1);
                 }
-            };
-            let plan = analyze_migration(&verified, &verified_v2);
-            print!("{}", plan.render_report());
-            if plan.has_breaking() {
-                ExitCode::from(3)
-            } else {
-                ExitCode::SUCCESS
             }
-        }
-
-        "test-walls" => match test_walls::run_live_wall_tests(&verified) {
-            Ok(true) => ExitCode::SUCCESS,
-            Ok(false) => ExitCode::from(1),
-            Err(e) => {
-                eprintln!("error: {e}");
-                ExitCode::from(1)
+            let pct = if real_pages == 0 { 0.0 } else { (flagged_pages as f64 / real_pages as f64) * 100.0 };
+            println!("AIR RAIL CALIBRATED BAR AUDIT (`made_up = false` only)");
+            println!("  Real sites audited: {real_sites}");
+            println!("  Real pages audited: {real_pages}");
+            println!("  Pages flagged:      {flagged_pages} ({pct:.2}%)");
+            for (r, c) in &by_rule {
+                println!("    {r:22}: {c}");
             }
-        },
-
-        "sim" => {
-            let mut cfg = SimConfig::default();
-            if let Some(s) = find_flag(&args, "--scenarios") {
-                cfg.scenarios = s.parse().unwrap_or(1000);
-            }
-            if let Some(s) = find_flag(&args, "--seed") {
-                cfg.seed = s.parse().unwrap_or(42);
-            }
-            let report = run_simulation(&verified, &cfg);
-            println!("{}", report.render_summary());
-            if report.all_passed() {
-                ExitCode::SUCCESS
-            } else {
-                for f in &report.failures {
-                    eprintln!("  FAIL: {f}");
-                }
-                ExitCode::from(1)
-            }
-        }
-
-        "build" => {
-            let out_dir = find_flag(&args, "--out")
-                .map(PathBuf::from)
-                .unwrap_or_else(|| PathBuf::from("generated"));
-            let bundle = emit_all(&verified);
-            if let Err(e) = fs::create_dir_all(&out_dir) {
-                eprintln!("error: failed to create `{}`: {e}", out_dir.display());
-                return ExitCode::from(1);
-            }
-            let stem = file
-                .file_stem()
-                .and_then(|s| s.to_str())
-                .unwrap_or("rail")
-                .replace('-', "_");
-            let mut written = Vec::new();
-
-            let rs_path = out_dir.join(format!("{stem}.rs"));
-            let _ = fs::write(&rs_path, &bundle.rust_rs);
-            written.push(rs_path);
-
-            let ts_path = out_dir.join(format!("{stem}.ts"));
-            let _ = fs::write(&ts_path, &bundle.typescript_ts);
-            written.push(ts_path);
-
-            let pc_path = out_dir.join(format!("{stem}.pc"));
-            let _ = fs::write(&pc_path, &bundle.paperclip_pc);
-            written.push(pc_path);
-
-            if let Some(sb) = &bundle.seatbelt_sb {
-                let sb_path = out_dir.join(format!("{stem}.sb"));
-                let _ = fs::write(&sb_path, sb);
-                written.push(sb_path);
-            }
-
-            println!(
-                "BUILT {} artifacts for `{}` (contract sha256:{}):",
-                written.len(),
-                file.display(),
-                &contract.digest[..12]
-            );
-            for p in written {
-                println!("  -> {}", p.display());
+            if !samples.is_empty() {
+                println!("  Samples:");
+                for s in samples { println!("{s}"); }
             }
             ExitCode::SUCCESS
         }
 
         "dev" => {
-            let port: u16 = find_flag(&args, "--port")
-                .and_then(|s| s.parse().ok())
-                .unwrap_or(4180);
-            let file_name = file
-                .file_name()
-                .and_then(|s| s.to_str())
-                .unwrap_or("workflow.rail")
-                .to_string();
-            match dev_server::serve(file_name, src, verified, port) {
+            let toml_path = PathBuf::from(&args[2]);
+            let port: u16 = find_flag(&args, "--port").and_then(|s| s.parse().ok()).unwrap_or(4180);
+            let toml_src = match fs::read_to_string(&toml_path) {
+                Ok(s) => s,
+                Err(e) => { eprintln!("error: failed to read `{}`: {e}", toml_path.display()); return ExitCode::from(1); }
+            };
+            let manifest = match TrustManifest::from_toml(&toml_src) {
+                Ok(m) => m,
+                Err(e) => { eprintln!("ERROR: {e}"); return ExitCode::from(1); }
+            };
+            let file_name = toml_path.file_name().and_then(|s| s.to_str()).unwrap_or("trust.toml").to_string();
+            match airail_sidecar::serve(file_name, toml_src, manifest, port) {
                 Ok(()) => ExitCode::SUCCESS,
-                Err(e) => {
-                    eprintln!("error: {e}");
-                    ExitCode::from(1)
-                }
+                Err(e) => { eprintln!("error: {e}"); ExitCode::from(1) }
             }
         }
 

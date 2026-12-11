@@ -1,0 +1,5 @@
+# trust.lock — Passkey-signed Trust Contract (DO NOT EDIT BY HAND)
+signer=craig
+digest=sha256:0b167bea7e4b684a0b96175f39316865608011adbef0b507be625286426ae088
+signature=pk1:b05b31400b204647ef8b03c4017900eded21c75f7fbbe75762e209dcca5a0821
+canonical={"version":1,"workflow":"omono-client-broadsheet","max_budget_micro_usd":750000,"stratified_audit_pct":15,"allowed_declassify_sites":0,"capabilities":{"dotwork_shotgun":{"egress_label":"workspace","irreversible":false,"approvers":[],"quorum":1,"channels":[],"max_call_micro_usd":200000},"omono_publish_broadsheet":{"egress_label":"public","irreversible":true,"approvers":["tim"],"quorum":1,"channels":["sidecar:curtain","sms:after-15m"],"quiet_hours":"22:00..08:00 America/Los_Angeles","ttl":"72h","on_stale":"merge_preserving_locks","max_call_micro_usd":0},"qa_factcheck_pool":{"egress_label":"workspace","irreversible":false,"approvers":["qa_pool_40","maya","alex","priya"],"quorum":2,"channels":["sidecar:qa-queue"],"ttl":"24h","max_call_micro_usd":0},"rootsignal_fetch":{"egress_label":"public","irreversible":false,"approvers":[],"quorum":1,"channels":[],"max_call_micro_usd":250000}}}

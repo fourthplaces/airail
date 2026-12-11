@@ -1,0 +1,9 @@
+[package]
+name = "airail-sidecar"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Embeddable Human-in-the-Loop Sidecar UI (Behind-the-Curtain editor, QA pool quorum, SMS preview, live trust diff) backed by airail-gate."
+
+[dependencies]
+airail-gate = { path = "../airail-gate" }

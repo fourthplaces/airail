@@ -1,8 +1,0 @@
-[package]
-name = "airail-sim"
-version.workspace = true
-edition.workspace = true
-description = "Deterministic fast-forward adversarial chaos simulator for compiled Air Rail tracks."
-
-[dependencies]
-airail-core = { path = "../airail-core" }

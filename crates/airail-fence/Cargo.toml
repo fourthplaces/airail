@@ -1,0 +1,9 @@
+[package]
+name = "airail-fence"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Optional macOS Seatbelt (sandbox-exec) kernel fence & live canary probe runner driven directly from trust.toml [fence] blocks (for Mothership and shell-capable agents)."
+
+[dependencies]
+airail-gate = { path = "../airail-gate" }

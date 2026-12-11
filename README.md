@@ -1,22 +1,171 @@
-# Air Rail (`.rail`)
+# Air Rail
 
-> **Let AI vibe-code multi-day, real-world autonomous systems in 30 seconds—and trust them with a FaceID tap—because a deterministic compiler proves the blast radius into a 6-line Trust Contract, humans steer from a 1-tap mobile curtain, and every human edit compiles the track closer to autopilot.**
+**Drop-in trust boundaries, human-in-the-loop Sidecar UI, and macOS kernel fences for AI applications — with zero custom DSL.**
 
-## How Air Rail Fits the Fourth Places Skeletal Stack
+Air Rail gives any Rust application (**Omono**, **Unplug**, **Root Signal**, **Mothership**) an unbypassable capability & human-approval boundary in **~25 lines of `trust.toml`** plus a Passkey-signed **`trust.lock`** ratchet — no custom parser, no second durable runtime, and full IDE / `rust-analyzer` ergonomics.
 
-- **Paperclip (`.pc`)** — Deterministic visual skeleton *(how pixels & UI look)*
-- **DW Shotgun (`.machine`)** — Deterministic app skeleton *(interactive state & 3s parallel slices)*
-- **Air Rail (`.rail`)** — Deterministic reality skeleton *(OS walls, durable multi-day sagas, spend caps, taint flow, and non-forgeable human curtains)*
+---
 
-## Four Primitives, Six Targets, Four Modes
+## Why Air Rail (No Custom DSL)
 
-One 25-line `.rail` file—built from just **four primitives** (`seal`, `station`, `switch`, `track`) and **proof-carrying types** (`Signed<T, Actor>`, `Fresh<T>`, `Tainted<T>`, `Secret<K>`)—compiles into:
-- **Targets:** `rust` (`fourthplaces/shared/{durable, attest, budget, collab-guard, keyframe}`), `ts`, `swift`, `paperclip` (`.pc` Curtain micro-UI & Train-Track map), `mcp` / GBNF, and OS walls (`Seatbelt` / `Landlock` / VM / proxy / `rail test-walls`).
-- **Modes (zero mocks, zero rewrites):** `rail run` (live production), `rail shadow` (silent write-stripped parallel scoring), `rail sim` (1,000 adversarial virtual-clock worlds in ~1.5s), and `rail dev` (local Mission Control + 1-tap Mobile Curtain + Fork-the-Universe replay).
+An AI coding agent editing a repository can silently delete a runtime check, widen a spend cap, drop a human approver, or add a raw `reqwest` call. Air Rail makes that physically impossible through four small, composable pieces:
 
-## Documents
+1. **`trust.toml` + `trust.lock` (`airail-gate`)** — A `<= 40`-line strict TOML manifest (`#[serde(deny_unknown_fields)]`, zero expressions) paired with a tamper-checked, operator-signed `trust.lock`. **Narrowing permissions auto-passes CI; ANY widening blocks both CI and host startup** until re-signed.
+2. **Compile-time Privacy Taint (`Private<T>` / `Public<T>`)** — `Private<T>` implements **no** `Serialize`, `Display`, `Debug`, or `Deref`. Passing private user data directly into a public egress handle fails at Rust compile time (`E0277`). The only exit is an explicit, CI-counted `declassify()` call.
+3. **No Ambient Authority (`scripts/check-trust-walls.mjs` + `CODEOWNERS`)** — Workflow crates are forbidden from depending on `reqwest`, `std::net`, `std::fs`, `std::env`, or `std::process::Command`. Every external effect flows through the host-owned `Gate`.
+4. **Embeddable Human-in-the-Loop Sidecar (`airail-sidecar`) + Optional OS Fence (`airail-fence`)** — Gives designers (Tim’s Behind-the-Curtain editor), QA pools (multi-reviewer quorum), and Mothership (live macOS `sandbox-exec` kernel walls) the exact same signed contract.
 
-- [docs/airail-homework.md](docs/airail-homework.md) — Problem, non-goals, required user affordances, end-to-end flows, 12 adversarial stress scenarios, and non-negotiable invariants.
-- [docs/airail-architecture.md](docs/airail-architecture.md) — The v2 11/10 design: 4-primitive proof-carrying calculus, Contract-Locked Evolution (`rail.contract.lock`), Taste Harvesting, Earned Autonomy, and polyglot compilation onto `fourthplaces/shared`.
-- [docs/airail-use-cases-and-kernel.md](docs/airail-use-cases-and-kernel.md) — Outer horizons (Russian-doll delegation, cross-org contracts, Morning Curtain), 30-item use-case catalog, and the irreducible 3-atom Occam kernel.
-- [docs/airail-adversarial-audit.md](docs/airail-adversarial-audit.md) — Brutal red-team security & design audit of the v0.1 `.rail` DSL and compiler (5 P0 soundness holes, 4 P1 contract/sim gaps, and exact v0.2 fix checklist).
+---
+
+## Workspace Crates
+
+| Crate | Purpose | Who Uses It |
+|---|---|---|
+| [`airail-gate`](crates/airail-gate) | `TrustManifest`, `trust.lock` ratchet, `Private<T>`/`Public<T>`/`declassify()`, metered `Gate`, `irreversible` holds, stratified random audit, calibrated `bar` checks | **All apps** (Unplug, Omono, Root Signal, Mothership) |
+| [`airail-sidecar`](crates/airail-sidecar) | Embeddable Behind-the-Curtain & QA Pool Sidecar UI (SMS preview, live section locking, overnight stale-data merge, live ratchet check) | **Omono**, **Unplug**, **Mothership** |
+| [`airail-fence`](crates/airail-fence) | Optional macOS `sandbox-exec` (Seatbelt) profile compiler & live 7-probe kernel canary verifier driven by `[fence]` in `trust.toml` | **Mothership** / shell-capable agents only |
+| [`airail-cli`](crates/airail-cli) | Single `airail` binary: `check`, `sign`, `test-walls`, `audit`, `dev` | Local dev & CI |
+
+---
+
+## Quickstart (3 Steps to Add to Any Repo)
+
+### 1. Add `airail-gate` to your `Cargo.toml`
+
+```toml
+[dependencies]
+airail-gate = { git = "https://github.com/fourthplaces/airail" }
+# Optional — only if you want the Human-in-the-Loop UI or macOS OS sandbox:
+airail-sidecar = { git = "https://github.com/fourthplaces/airail" }
+airail-fence   = { git = "https://github.com/fourthplaces/airail" }
+```
+
+### 2. Write a 25-line `trust.toml` and sign `trust.lock`
+
+```toml
+# trust.toml
+version = 1
+workflow = "unplug-broadsheet-publish"
+max_budget_micro_usd = 2500000      # $2.50 hard metered ceiling per run
+stratified_audit_pct = 10           # permanent 10% random human audit (silence never approves)
+allowed_declassify_sites = 1        # exact count of declassify() exits in workflow crate
+
+[capabilities.rootsignal_research]
+egress_label = "public"             # rejects Private<T> at compile time
+irreversible = false
+approvers = []
+max_call_micro_usd = 1000000        # $1.00 per metered search
+
+[capabilities.unplug_mint_edition]
+egress_label = "public"
+irreversible = true                 # irreversible public publish requires human sign-off
+approvers = ["owner", "tim"]
+quorum = 1
+channels = ["sidecar:curtain", "sms:after-15m"]
+ttl = "72h"
+on_stale = "merge_preserving_locks"
+max_call_micro_usd = 0
+```
+
+Sign the initial lockfile (set `AIRAIL_OPERATOR_KEY` in CI / Passkey KMS):
+
+```sh
+RUSTC_WRAPPER='' cargo build --release -p airail-cli
+./target/release/airail sign examples/unplug-publish.trust.toml --signer craig
+```
+
+### 3. Enforce in Host Startup & CI
+
+**In your workflow crate** (pure Sans-I/O, zero `reqwest` / `std::net` / `std::fs` / `std::env`):
+
+```rust
+use airail_gate::{declassify, Private, Public};
+
+pub struct JournalNote { pub email: String, pub topic: String }
+
+// Passing `Private<JournalNote>` straight to a `Public<String>` egress handle fails `cargo check`!
+// This single counted exit is verified against `allowed_declassify_sites = 1`:
+pub fn extract_query(note: Private<JournalNote>) -> Public<String> {
+    declassify("strip personal journal fields; emit topic only", note, |n| n.topic)
+}
+```
+
+**In your host crate** (fail-closed startup + metered execution + human holds):
+
+```rust
+use airail_gate::{EffectRequest, Gate, GateOutcome};
+
+// Refuses to boot if `trust.toml` widens beyond signed `trust.lock`!
+let mut gate = Gate::open_fail_closed(toml_src, lock_src, Some(&operator_key))?;
+
+match gate.execute(&EffectRequest {
+    capability: "unplug_mint_edition".into(),
+    metered_micro_usd: 0,
+    approvers_signed: vec![],
+}, audit_roll) {
+    GateOutcome::HeldForHumanApproval { required_approvers, needed_quorum, .. } => {
+        // Park in `shared::durable` and show in `airail-sidecar` / SMS!
+    }
+    GateOutcome::HeldForStratifiedAudit { .. } => {
+        // Permanent random human check — silence NEVER counts as approval!
+    }
+    GateOutcome::Executed { remaining_micro_usd, .. } => { /* proceed */ }
+    GateOutcome::Denied(reason) => { /* fail loud */ }
+}
+```
+
+**In CI + `.github/CODEOWNERS`:**
+
+```sh
+node scripts/check-trust-walls.mjs \
+  --workflow crates/my-workflow \
+  --trust trust.toml \
+  --lock trust.lock \
+  --bin ./target/release/airail
+```
+
+Lock `trust.toml`, `trust.lock`, `scripts/check-trust-walls.mjs`, and `.github/workflows/` in `CODEOWNERS` so coding agents cannot edit the walls themselves.
+
+---
+
+## CLI Reference (`airail`)
+
+| Command | What It Does | Exit Codes |
+|---|---|---|
+| `airail check <trust.toml> [--lock <file>]` | Validates `trust.toml` (`deny_unknown_fields`), verifies `trust.lock`, prints plain-English 6-line `trust diff` | `0` identical/tightened · `3` widened (blocked) · `4` tampered lock |
+| `airail sign <trust.toml> [--lock <file>] [--signer name]` | Signs and writes tamper-checked `trust.lock` | `0` signed |
+| `airail test-walls <trust.toml>` | Compiles `[fence]` to macOS Seatbelt `.sb` and runs **7 live kernel canary probes** (`control.rw_ok`, `.env`, `$HOME/.ssh`, `$HOME/Documents`, `/Volumes`, `pbpaste`, `1.1.1.1`) | `0` all walls verified · `1` breach |
+| `airail audit <dir>` | Runs calibrated `airail_gate::bar` checks over historical `*.pages.json` broadsheets to measure false-positive rate before shipping rules | `0` audit printed |
+| `airail dev <trust.toml> [--port 4180]` | Launches the live Human-in-the-Loop Sidecar UI (`http://127.0.0.1:4180`) | runs HTTP server |
+
+---
+
+## Included Examples
+
+- [`examples/unplug-publish.trust.toml`](examples/unplug-publish.trust.toml) — Unplug broadsheet publish (`Private<T>` journal isolation, `allowed_declassify_sites = 1`, `\$2.50` metered ceiling, irreversible edition hold).
+- [`examples/omono-curtain.trust.toml`](examples/omono-curtain.trust.toml) — Omono Tim’s Behind-the-Curtain + 40-person QA pool (`quorum = 2`, quiet hours, `72h` TTL, `merge_preserving_locks`).
+- [`examples/mothership.trust.toml`](examples/mothership.trust.toml) — Mothership autonomous agent with `[fence]` macOS Seatbelt wall (`rw_paths`, `hide_globs`, `forbid_paths`, `allow_domains`, `deny_desktop`).
+
+### Try It Locally
+
+```sh
+# 1. Run all unit tests
+RUSTC_WRAPPER='' cargo test --workspace
+
+# 2. Check signed trust contracts
+RUSTC_WRAPPER='' cargo run -p airail-cli -- check examples/omono-curtain.trust.toml
+
+# 3. Run 7 live macOS kernel sandbox probes (Mothership)
+RUSTC_WRAPPER='' cargo run -p airail-cli -- test-walls examples/mothership.trust.toml
+
+# 4. Launch Tim's Behind-the-Curtain Sidecar UI at http://127.0.0.1:4180
+RUSTC_WRAPPER='' cargo run -p airail-cli -- dev examples/omono-curtain.trust.toml --port 4180
+```
+
+---
+
+## Design Decisions & Calibration Notes
+
+- **No silence-as-approval (`graduate` removed):** Silence during a timeout window must never auto-approve irreversible actions. Use `stratified_audit_pct` for permanent random human audits instead.
+- **Output bars stay out of `trust.toml`:** House-style checks live in plain Rust (`airail_gate::bar`) so designers aren’t Passkey-signing em-dash tweaks, and every rule should be calibrated against real historical broadsheets (`airail audit`) before enforcement.
+- **macOS build note:** Prefix Cargo commands with `RUSTC_WRAPPER=''` if a global `sccache` wrapper is active on macOS.
