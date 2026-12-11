@@ -9,6 +9,9 @@
 
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
+use std::fs;
+use std::path::Path;
+use std::sync::Mutex;
 
 // ═══════════════════════════════════════════════════════════════════════════════
 // 1. COMPILE-TIME TAINT HANDLES (`Private<T>` has NO Serialize, Display, or Debug)
@@ -75,12 +78,30 @@ fn default_true() -> bool {
 pub struct TrustManifest {
     pub version: u32,
     pub workflow: String,
+    #[serde(default)]
     pub max_budget_micro_usd: u64,
+    #[serde(default)]
     pub stratified_audit_pct: u32,
+    #[serde(default)]
     pub allowed_declassify_sites: usize,
+    /// Repo-relative guard files or directories (e.g., `blocks.toml`, `scripts/check-blocks.py`,
+    /// `modules/ci/organ-edges.toml`, `modules/dev/xtask`) whose SHA-256 hashes are sealed into
+    /// `trust.lock`. Editing any protected file or removing a path counts as a WIDENING and blocks
+    /// CI until re-signed by an operator.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub protected_files: Vec<String>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub capabilities: BTreeMap<String, CapabilitySpec>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub fence: Option<FenceSpec>,
+}
+
+/// Verified contents of a signed `trust.lock`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SignedLock {
+    pub manifest: TrustManifest,
+    pub signer: String,
+    pub protected_hashes: BTreeMap<String, String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -194,11 +215,133 @@ fn label_rank(label: &str) -> u8 {
     }
 }
 
+fn normalize_rel_path(raw: &str) -> Result<String, String> {
+    let trimmed = raw.trim().trim_start_matches("./");
+    if trimmed.is_empty() || trimmed.starts_with('/') || trimmed.contains('\\') {
+        return Err(format!("protected_files entry `{raw}` must be a clean repo-relative path"));
+    }
+    for seg in trimmed.split('/') {
+        if seg.is_empty() || seg == "." || seg == ".." {
+            return Err(format!("protected_files entry `{raw}` contains invalid path segment `{seg}`"));
+        }
+    }
+    Ok(trimmed.to_string())
+}
+
+fn collect_protected_dir(
+    root: &Path,
+    dir: &Path,
+    out: &mut BTreeMap<String, String>,
+) -> Result<(), String> {
+    let mut entries: Vec<_> = fs::read_dir(dir)
+        .map_err(|e| format!("failed to read protected directory `{}`: {e}", dir.display()))?
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(|e| format!("failed to list `{}`: {e}", dir.display()))?;
+    entries.sort_by_key(|e| e.file_name());
+    for entry in entries {
+        let name = entry.file_name();
+        let name_str = name.to_string_lossy();
+        if matches!(name_str.as_ref(), ".git" | "target" | "node_modules" | ".DS_Store") {
+            continue;
+        }
+        let path = entry.path();
+        if path.is_dir() {
+            collect_protected_dir(root, &path, out)?;
+        } else if path.is_file() {
+            let rel = path
+                .strip_prefix(root)
+                .map_err(|e| format!("failed to relativize `{}`: {e}", path.display()))?
+                .to_string_lossy()
+                .replace('\\', "/");
+            let bytes = fs::read(&path)
+                .map_err(|e| format!("failed to read protected file `{rel}`: {e}"))?;
+            out.insert(rel, sha256_hex(&bytes));
+        }
+    }
+    Ok(())
+}
+
+/// Computes deterministic `rel_path -> sha256_hex` hashes for every file and directory listed in
+/// `protected_files` relative to `base_dir`.
+pub fn hash_protected_paths(
+    base_dir: &Path,
+    paths: &[String],
+) -> Result<BTreeMap<String, String>, String> {
+    let mut out = BTreeMap::new();
+    for raw in paths {
+        let norm = normalize_rel_path(raw)?;
+        let full = base_dir.join(&norm);
+        if !full.exists() {
+            return Err(format!(
+                "protected path `{norm}` does not exist under `{}`",
+                base_dir.display()
+            ));
+        }
+        if full.is_dir() {
+            collect_protected_dir(base_dir, &full, &mut out)?;
+        } else if full.is_file() {
+            let bytes = fs::read(&full)
+                .map_err(|e| format!("failed to read protected file `{norm}`: {e}"))?;
+            out.insert(norm, sha256_hex(&bytes));
+        } else {
+            return Err(format!("protected path `{norm}` is neither a regular file nor directory"));
+        }
+    }
+    Ok(out)
+}
+
+/// Verifies every file sealed in `locked_hashes` still matches on disk and checks that no
+/// unauthorized file was added under a protected directory. Returns plain-English violations.
+pub fn verify_protected_files(
+    base_dir: &Path,
+    locked_hashes: &BTreeMap<String, String>,
+    current_paths: &[String],
+) -> Vec<String> {
+    if locked_hashes.is_empty() && current_paths.is_empty() {
+        return Vec::new();
+    }
+    let current_hashes = match hash_protected_paths(base_dir, current_paths) {
+        Ok(h) => h,
+        Err(e) => return vec![format!("Protected guard file check FAILED: {e}")],
+    };
+    let mut violations = Vec::new();
+    for (path, expected) in locked_hashes {
+        match current_hashes.get(path) {
+            None => violations.push(format!(
+                "Protected guard file `{path}` was DELETED or UNPROTECTED without re-signing."
+            )),
+            Some(actual) if actual != expected => violations.push(format!(
+                "Protected guard file `{path}` was MODIFIED without Passkey re-signing (`{}` -> `{}`).",
+                &expected[..12],
+                &actual[..12]
+            )),
+            Some(_) => {}
+        }
+    }
+    // Also catch a new file dropped inside a locked protected directory (e.g., `dev/xtask/`).
+    for (path, _) in &current_hashes {
+        if !locked_hashes.contains_key(path) {
+            let under_existing_dir = locked_hashes.keys().any(|k| {
+                k.rsplit_once('/').is_some_and(|(dir, _)| path.starts_with(&format!("{dir}/")))
+            });
+            if under_existing_dir {
+                violations.push(format!(
+                    "New file `{path}` added inside a protected guard directory without re-signing."
+                ));
+            }
+        }
+    }
+    violations
+}
+
 impl TrustManifest {
     pub fn from_toml(src: &str) -> Result<Self, String> {
         let m: Self = toml::from_str(src).map_err(|e| format!("invalid trust.toml: {e}"))?;
         if m.stratified_audit_pct > 100 {
             return Err("stratified_audit_pct must be <= 100".into());
+        }
+        for p in &m.protected_files {
+            normalize_rel_path(p)?;
         }
         if let Some(fence) = &m.fence {
             if !fence.fail_closed {
@@ -233,26 +376,55 @@ impl TrustManifest {
         sha256_hex(self.canonical_json().as_bytes())
     }
 
-    /// Writes a tamper-checked `trust.lock` signed by an operator key/Passkey.
+    fn lock_digest(&self, protected_hashes: &BTreeMap<String, String>) -> String {
+        if protected_hashes.is_empty() {
+            self.digest()
+        } else {
+            let pjson = serde_json::to_string(protected_hashes).expect("protected hashes serialize");
+            sha256_hex(format!("{}|protected={pjson}", self.canonical_json()).as_bytes())
+        }
+    }
+
+    /// Writes a tamper-checked `trust.lock` signed by an operator key/Passkey (no protected files).
     pub fn to_lockfile(&self, signer_id: &str, signing_secret: &str) -> String {
-        let digest = self.digest();
+        self.to_lockfile_with_protected(&BTreeMap::new(), signer_id, signing_secret)
+    }
+
+    /// Writes a tamper-checked `trust.lock` sealing both the manifest AND SHA-256 digests of all
+    /// `protected_files` under the same operator signature.
+    pub fn to_lockfile_with_protected(
+        &self,
+        protected_hashes: &BTreeMap<String, String>,
+        signer_id: &str,
+        signing_secret: &str,
+    ) -> String {
+        let digest = self.lock_digest(protected_hashes);
         let sig = sha256_hex(format!("passkey-v1|{signer_id}|{digest}|{signing_secret}").as_bytes());
-        format!(
+        let mut out = format!(
             "# trust.lock — Passkey-signed Trust Contract (DO NOT EDIT BY HAND)\n\
              signer={signer_id}\n\
              digest=sha256:{digest}\n\
              signature=pk1:{sig}\n\
              canonical={}\n",
             self.canonical_json()
-        )
+        );
+        if !protected_hashes.is_empty() {
+            let pjson = serde_json::to_string(protected_hashes).expect("protected hashes serialize");
+            out.push_str(&format!("protected={pjson}\n"));
+        }
+        out
     }
 
-    /// Fail-closed lockfile parser + digest & signature verifier.
-    pub fn parse_lockfile(lock_src: &str, expected_secret: Option<&str>) -> Result<(Self, String), String> {
+    /// Fail-closed lockfile parser returning the manifest, signer, and sealed `protected_hashes`.
+    pub fn parse_lockfile_full(
+        lock_src: &str,
+        expected_secret: Option<&str>,
+    ) -> Result<SignedLock, String> {
         let mut signer = None;
         let mut digest = None;
         let mut signature = None;
         let mut canonical = None;
+        let mut protected_raw = None;
         for line in lock_src.lines() {
             let line = line.trim();
             if line.is_empty() || line.starts_with('#') {
@@ -264,6 +436,7 @@ impl TrustManifest {
                     "digest" => digest = Some(v.trim().to_string()),
                     "signature" => signature = Some(v.trim().to_string()),
                     "canonical" => canonical = Some(v.trim().to_string()),
+                    "protected" => protected_raw = Some(v.trim().to_string()),
                     other => return Err(format!("unknown field `{other}` in trust.lock")),
                 }
             }
@@ -275,20 +448,36 @@ impl TrustManifest {
 
         let manifest: Self =
             serde_json::from_str(&canonical).map_err(|e| format!("corrupt canonical JSON in trust.lock: {e}"))?;
-        let computed = format!("sha256:{}", manifest.digest());
+        let protected_hashes: BTreeMap<String, String> = match protected_raw {
+            Some(raw) => serde_json::from_str(&raw)
+                .map_err(|e| format!("corrupt protected JSON in trust.lock: {e}"))?,
+            None => BTreeMap::new(),
+        };
+        let lock_dig = manifest.lock_digest(&protected_hashes);
+        let computed = format!("sha256:{lock_dig}");
         if computed != digest {
             return Err(format!("TAMPERED trust.lock: digest mismatch (header `{digest}` != computed `{computed}`)"));
         }
         if let Some(secret) = expected_secret {
             let expected_sig = format!(
                 "pk1:{}",
-                sha256_hex(format!("passkey-v1|{signer}|{}|{secret}", manifest.digest()).as_bytes())
+                sha256_hex(format!("passkey-v1|{signer}|{lock_dig}|{secret}").as_bytes())
             );
             if expected_sig != signature {
                 return Err("INVALID PASSKEY SIGNATURE on trust.lock (agent cannot forge operator signature)".into());
             }
         }
-        Ok((manifest, signer))
+        Ok(SignedLock {
+            manifest,
+            signer,
+            protected_hashes,
+        })
+    }
+
+    /// Fail-closed lockfile parser + digest & signature verifier (manifest + signer tuple).
+    pub fn parse_lockfile(lock_src: &str, expected_secret: Option<&str>) -> Result<(Self, String), String> {
+        let parsed = Self::parse_lockfile_full(lock_src, expected_secret)?;
+        Ok((parsed.manifest, parsed.signer))
     }
 
     /// Compares a candidate `trust.toml` (`self`) against the signed baseline (`locked`).
@@ -395,6 +584,16 @@ impl TrustManifest {
             }
         }
 
+        // Protected guard files ratchet (removing a protected path is a widening; adding narrows)
+        let old_prot: BTreeSet<&str> = locked.protected_files.iter().map(String::as_str).collect();
+        let new_prot: BTreeSet<&str> = self.protected_files.iter().map(String::as_str).collect();
+        for dropped in old_prot.difference(&new_prot) {
+            widened.push(format!("Protected guard path `{dropped}` REMOVED from `protected_files`."));
+        }
+        for added in new_prot.difference(&old_prot) {
+            narrowed.push(format!("Protected guard path `{added}` added to `protected_files`."));
+        }
+
         // Fence attenuation check (for Mothership `[fence]` blocks)
         match (&locked.fence, &self.fence) {
             (Some(_), None) => widened.push("OS kernel `[fence]` REMOVED completely.".into()),
@@ -497,28 +696,137 @@ impl TrustManifest {
             ),
             None => "OS Fence:   none (application-layer capability gate)".to_string(),
         };
+        let caps_str = if self.capabilities.is_empty() {
+            "none (guard-lock only)".to_string()
+        } else {
+            self.capabilities.keys().cloned().collect::<Vec<_>>().join(", ")
+        };
+        let prot_str = if self.protected_files.is_empty() {
+            "none".to_string()
+        } else {
+            format!("{} path(s) ({})", self.protected_files.len(), self.protected_files.join(", "))
+        };
         format!(
             "TRUST CONTRACT · [{}] (sha256:{})\n\
              1. Human Gates:  {}\n\
              2. Budget Cap:   ${:.2}/run (metered micro-USD)\n\
              3. Random Audit: {}% permanent stratified human check (silence never approves)\n\
              4. Privacy Exit: {} counted declassify() site(s)\n\
-             5. Capabilities: {}\n\
-             6. {fence_line}",
+             5. Capabilities: {caps_str}\n\
+             6. Protected:    {prot_str}\n\
+             7. {fence_line}",
             self.workflow,
             &self.digest()[..12],
             if gates.is_empty() { "none".into() } else { gates.join(", ") },
             self.max_budget_micro_usd as f64 / 1e6,
             self.stratified_audit_pct,
             self.allowed_declassify_sites,
-            self.capabilities.keys().cloned().collect::<Vec<_>>().join(", "),
         )
     }
 }
 
 // ═══════════════════════════════════════════════════════════════════════════════
-// 3. HOST EFFECT INTERPRETER (`Gate` — metered spend + human quorum + stratified audit)
+// 3. PLUGGABLE SPEND METER & HOST EFFECT INTERPRETER (`Meter`, `Gate`)
 // ═══════════════════════════════════════════════════════════════════════════════
+
+/// Spend accounting backend for [`Gate`].
+///
+/// - [`LocalMeter`] (default): enforces `max_call_micro_usd` and `max_budget_micro_usd` in memory.
+/// - [`ExternalMeter`]: delegates wallet / spend enforcement to an external ledger such as
+///   `fourthplaces/shared::budget::PgLedger` so Omono and Root Signal never maintain two ledgers.
+pub trait Meter: std::fmt::Debug + Send + Sync {
+    /// Checks and records `metered_micro_usd` for `capability`, returning
+    /// `Ok((total_spent_micro_usd, remaining_micro_usd))` or a denial message.
+    fn check_and_record(
+        &mut self,
+        capability: &str,
+        metered_micro_usd: u64,
+        per_call_cap: u64,
+        run_ceiling: u64,
+    ) -> Result<(u64, u64), String>;
+
+    fn spent_micro_usd(&self) -> u64;
+}
+
+/// Default in-memory micro-USD meter enforcing per-call and per-run ceilings.
+#[derive(Debug, Default)]
+pub struct LocalMeter {
+    spent_micro_usd: u64,
+}
+
+impl Meter for LocalMeter {
+    fn check_and_record(
+        &mut self,
+        capability: &str,
+        metered_micro_usd: u64,
+        per_call_cap: u64,
+        run_ceiling: u64,
+    ) -> Result<(u64, u64), String> {
+        if metered_micro_usd > per_call_cap {
+            return Err(format!(
+                "`{capability}` metered spend ${:.2} exceeds per-call cap ${:.2}",
+                metered_micro_usd as f64 / 1e6,
+                per_call_cap as f64 / 1e6
+            ));
+        }
+        if self.spent_micro_usd.saturating_add(metered_micro_usd) > run_ceiling {
+            return Err(format!(
+                "total metered spend ${:.2} would exceed run ceiling ${:.2}",
+                (self.spent_micro_usd + metered_micro_usd) as f64 / 1e6,
+                run_ceiling as f64 / 1e6
+            ));
+        }
+        self.spent_micro_usd += metered_micro_usd;
+        Ok((self.spent_micro_usd, run_ceiling - self.spent_micro_usd))
+    }
+
+    fn spent_micro_usd(&self) -> u64 {
+        self.spent_micro_usd
+    }
+}
+
+/// Delegated spend meter for hosts that already enforce row-locked multi-tenant wallets via
+/// `fourthplaces/shared::budget::PgLedger` (e.g., Omono, Root Signal).
+#[derive(Debug, Clone)]
+pub struct ExternalMeter {
+    pub ledger_name: &'static str,
+    pub enforce_per_call_cap: bool,
+}
+
+impl ExternalMeter {
+    /// Delegates total-budget accounting to `ledger_name` (e.g. `"budget::PgLedger"`) while
+    /// still checking per-call caps when `max_call_micro_usd > 0`.
+    pub fn delegated(ledger_name: &'static str) -> Self {
+        Self {
+            ledger_name,
+            enforce_per_call_cap: true,
+        }
+    }
+}
+
+impl Meter for ExternalMeter {
+    fn check_and_record(
+        &mut self,
+        capability: &str,
+        metered_micro_usd: u64,
+        per_call_cap: u64,
+        run_ceiling: u64,
+    ) -> Result<(u64, u64), String> {
+        if self.enforce_per_call_cap && per_call_cap > 0 && metered_micro_usd > per_call_cap {
+            return Err(format!(
+                "`{capability}` metered spend ${:.2} exceeds per-call cap ${:.2} (delegated to {})",
+                metered_micro_usd as f64 / 1e6,
+                per_call_cap as f64 / 1e6,
+                self.ledger_name
+            ));
+        }
+        Ok((0, run_ceiling))
+    }
+
+    fn spent_micro_usd(&self) -> u64 {
+        0
+    }
+}
 
 #[derive(Debug, Clone)]
 pub struct EffectRequest {
@@ -538,15 +846,26 @@ pub enum GateOutcome {
 #[derive(Debug)]
 pub struct Gate {
     manifest: TrustManifest,
-    spent_micro_usd: u64,
+    meter: Box<dyn Meter>,
 }
 
 impl Gate {
-    /// Fail-closed startup: refuses to boot if `trust.toml` widens beyond signed `trust.lock`.
+    /// Fail-closed startup using the default [`LocalMeter`]: refuses to boot if `trust.toml`
+    /// widens beyond signed `trust.lock`.
     pub fn open_fail_closed(
         toml_src: &str,
         lock_src: &str,
         operator_secret: Option<&str>,
+    ) -> Result<Self, String> {
+        Self::open_fail_closed_with_meter(toml_src, lock_src, operator_secret, Box::new(LocalMeter::default()))
+    }
+
+    /// Fail-closed startup with a custom [`Meter`] (e.g., [`ExternalMeter::delegated("budget::PgLedger")`]).
+    pub fn open_fail_closed_with_meter(
+        toml_src: &str,
+        lock_src: &str,
+        operator_secret: Option<&str>,
+        meter: Box<dyn Meter>,
     ) -> Result<Self, String> {
         let current = TrustManifest::from_toml(toml_src)?;
         let (locked, _signer) = TrustManifest::parse_lockfile(lock_src, operator_secret)?;
@@ -556,7 +875,13 @@ impl Gate {
                 reasons.join(" | ")
             ));
         }
-        Ok(Self { manifest: current, spent_micro_usd: 0 })
+        Ok(Self { manifest: current, meter })
+    }
+
+    /// Swaps the spend meter (e.g., to delegate spend to `shared::budget::PgLedger`).
+    pub fn with_meter(mut self, meter: Box<dyn Meter>) -> Self {
+        self.meter = meter;
+        self
     }
 
     pub fn manifest(&self) -> &TrustManifest {
@@ -564,28 +889,13 @@ impl Gate {
     }
 
     pub fn spent_micro_usd(&self) -> u64 {
-        self.spent_micro_usd
+        self.meter.spent_micro_usd()
     }
 
     pub fn execute(&mut self, req: &EffectRequest, audit_roll_0_to_99: u32) -> GateOutcome {
         let Some(cap) = self.manifest.capabilities.get(&req.capability) else {
             return GateOutcome::Denied(format!("undeclared capability `{}`", req.capability));
         };
-        if req.metered_micro_usd > cap.max_call_micro_usd {
-            return GateOutcome::Denied(format!(
-                "`{}` metered spend ${:.2} exceeds per-call cap ${:.2}",
-                req.capability,
-                req.metered_micro_usd as f64 / 1e6,
-                cap.max_call_micro_usd as f64 / 1e6
-            ));
-        }
-        if self.spent_micro_usd.saturating_add(req.metered_micro_usd) > self.manifest.max_budget_micro_usd {
-            return GateOutcome::Denied(format!(
-                "total metered spend ${:.2} would exceed run ceiling ${:.2}",
-                (self.spent_micro_usd + req.metered_micro_usd) as f64 / 1e6,
-                self.manifest.max_budget_micro_usd as f64 / 1e6
-            ));
-        }
         if cap.irreversible || !cap.approvers.is_empty() {
             let valid_signers: BTreeSet<&str> = req
                 .approvers_signed
@@ -608,11 +918,143 @@ impl Gate {
             };
         }
 
-        self.spent_micro_usd += req.metered_micro_usd;
-        GateOutcome::Executed {
-            spent_micro_usd: self.spent_micro_usd,
-            remaining_micro_usd: self.manifest.max_budget_micro_usd - self.spent_micro_usd,
+        match self.meter.check_and_record(
+            &req.capability,
+            req.metered_micro_usd,
+            cap.max_call_micro_usd,
+            self.manifest.max_budget_micro_usd,
+        ) {
+            Ok((spent_micro_usd, remaining_micro_usd)) => GateOutcome::Executed {
+                spent_micro_usd,
+                remaining_micro_usd,
+            },
+            Err(reason) => GateOutcome::Denied(reason),
         }
+    }
+}
+
+// ═══════════════════════════════════════════════════════════════════════════════
+// 4. PLUGGABLE DURABLE HITL QUEUE (`QueueStore`, `InMemoryQueueStore`)
+// ═══════════════════════════════════════════════════════════════════════════════
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum HeldStatus {
+    Pending,
+    Approved,
+    Rejected,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HeldItem {
+    pub id: String,
+    pub workflow: String,
+    pub capability: String,
+    pub title: String,
+    pub reason: String,
+    pub required_approvers: Vec<String>,
+    pub needed_quorum: u32,
+    #[serde(default)]
+    pub signed_approvers: Vec<String>,
+    #[serde(default)]
+    pub payload: serde_json::Value,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub attestation: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rejection_reason: Option<String>,
+    pub status: HeldStatus,
+}
+
+/// Pluggable storage seam for Human-in-the-Loop holds served by `airail-sidecar`.
+///
+/// - [`InMemoryQueueStore`]: zero-setup default for `airail dev` and tests.
+/// - Production hosts (e.g., Omono) implement `QueueStore` over Postgres / `shared::durable`
+///   so Tim's holds and QA quorum approvals survive restarts across days.
+pub trait QueueStore: Send + Sync {
+    fn enqueue(&self, item: HeldItem) -> Result<(), String>;
+    fn list(&self) -> Result<Vec<HeldItem>, String>;
+    fn get(&self, id: &str) -> Result<Option<HeldItem>, String>;
+    fn record_signature(&self, id: &str, approver: &str, attestation: &str) -> Result<HeldItem, String>;
+    fn reject(&self, id: &str, approver: &str, reason: &str) -> Result<HeldItem, String>;
+}
+
+/// Thread-safe in-memory [`QueueStore`] used by `airail dev` and unit tests.
+#[derive(Debug, Default)]
+pub struct InMemoryQueueStore {
+    items: Mutex<Vec<HeldItem>>,
+}
+
+impl InMemoryQueueStore {
+    pub fn with_items(items: Vec<HeldItem>) -> Self {
+        Self { items: Mutex::new(items) }
+    }
+}
+
+impl QueueStore for InMemoryQueueStore {
+    fn enqueue(&self, item: HeldItem) -> Result<(), String> {
+        let mut guard = self.items.lock().map_err(|_| "queue lock poisoned".to_string())?;
+        if guard.iter().any(|existing| existing.id == item.id) {
+            return Err(format!("held item `{}` already exists", item.id));
+        }
+        guard.push(item);
+        Ok(())
+    }
+
+    fn list(&self) -> Result<Vec<HeldItem>, String> {
+        let guard = self.items.lock().map_err(|_| "queue lock poisoned".to_string())?;
+        Ok(guard.clone())
+    }
+
+    fn get(&self, id: &str) -> Result<Option<HeldItem>, String> {
+        let guard = self.items.lock().map_err(|_| "queue lock poisoned".to_string())?;
+        Ok(guard.iter().find(|i| i.id == id).cloned())
+    }
+
+    fn record_signature(&self, id: &str, approver: &str, attestation: &str) -> Result<HeldItem, String> {
+        let mut guard = self.items.lock().map_err(|_| "queue lock poisoned".to_string())?;
+        let item = guard
+            .iter_mut()
+            .find(|i| i.id == id)
+            .ok_or_else(|| format!("held item `{id}` not found"))?;
+        if item.status == HeldStatus::Rejected {
+            return Err(format!("held item `{id}` was already rejected"));
+        }
+        if !item.required_approvers.is_empty()
+            && !item.required_approvers.iter().any(|allowed| allowed == approver)
+        {
+            return Err(format!(
+                "approver `{approver}` is not authorized for `{}` (allowed: {})",
+                item.capability,
+                item.required_approvers.join(", ")
+            ));
+        }
+        if !item.signed_approvers.iter().any(|s| s == approver) {
+            item.signed_approvers.push(approver.to_string());
+        }
+        item.attestation = Some(attestation.to_string());
+        if (item.signed_approvers.len() as u32) >= item.needed_quorum.max(1) {
+            item.status = HeldStatus::Approved;
+        }
+        Ok(item.clone())
+    }
+
+    fn reject(&self, id: &str, approver: &str, reason: &str) -> Result<HeldItem, String> {
+        let mut guard = self.items.lock().map_err(|_| "queue lock poisoned".to_string())?;
+        let item = guard
+            .iter_mut()
+            .find(|i| i.id == id)
+            .ok_or_else(|| format!("held item `{id}` not found"))?;
+        if !item.required_approvers.is_empty()
+            && !item.required_approvers.iter().any(|allowed| allowed == approver)
+        {
+            return Err(format!(
+                "approver `{approver}` is not authorized to reject `{}`",
+                item.capability
+            ));
+        }
+        item.status = HeldStatus::Rejected;
+        item.rejection_reason = Some(reason.to_string());
+        Ok(item.clone())
     }
 }
 
@@ -904,5 +1346,113 @@ deny_desktop = ["clipboard"]
             }
         });
         assert!(bar::audit_broadsheet_page("mill-valley", &page).is_empty());
+    }
+
+    #[test]
+    fn protected_files_ratchet_catches_tampering_and_supports_guard_only_manifest() {
+        let tmp = std::env::temp_dir().join(format!("airail_prot_test_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&tmp);
+        fs::create_dir_all(tmp.join("ci")).unwrap();
+        fs::write(tmp.join("blocks.toml"), "[block.core]\nreaches = []\n").unwrap();
+        fs::write(tmp.join("ci/organ-edges.toml"), "[crate.archive]\nallow = []\n").unwrap();
+
+        // Guard-only 5-line trust.toml (e.g., Root Signal / Omono walls-only adoption)
+        let guard_toml = r#"
+version = 1
+workflow = "repo-guards"
+protected_files = ["blocks.toml", "ci"]
+"#;
+        let m = TrustManifest::from_toml(guard_toml).expect("guard-only manifest parses");
+        assert_eq!(m.max_budget_micro_usd, 0);
+        assert!(m.capabilities.is_empty());
+
+        let hashes = hash_protected_paths(&tmp, &m.protected_files).expect("hash protected paths");
+        assert_eq!(hashes.len(), 2);
+        let lock = m.to_lockfile_with_protected(&hashes, "craig", "op-secret");
+        let parsed = TrustManifest::parse_lockfile_full(&lock, Some("op-secret")).expect("parse lock");
+        assert!(verify_protected_files(&tmp, &parsed.protected_hashes, &m.protected_files).is_empty());
+
+        // 1. Agent edits `blocks.toml` without re-signing -> BLOCKED
+        fs::write(tmp.join("blocks.toml"), "[block.core]\nreaches = [\"network\"]\n").unwrap();
+        let v1 = verify_protected_files(&tmp, &parsed.protected_hashes, &m.protected_files);
+        assert_eq!(v1.len(), 1);
+        assert!(v1[0].contains("blocks.toml") && v1[0].contains("MODIFIED"));
+
+        // Restore and drop a rogue file into protected `ci/` directory -> BLOCKED
+        fs::write(tmp.join("blocks.toml"), "[block.core]\nreaches = []\n").unwrap();
+        fs::write(tmp.join("ci/bypass.toml"), "allow_all = true\n").unwrap();
+        let v2 = verify_protected_files(&tmp, &parsed.protected_hashes, &m.protected_files);
+        assert_eq!(v2.len(), 1);
+        assert!(v2[0].contains("ci/bypass.toml"));
+
+        // 2. Agent removes `blocks.toml` from `protected_files` -> WIDENED
+        let loosened = TrustManifest::from_toml(
+            "version = 1\nworkflow = \"repo-guards\"\nprotected_files = [\"ci\"]\n",
+        )
+        .unwrap();
+        assert!(matches!(loosened.diff_against(&parsed.manifest), RatchetVerdict::Widened(_)));
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn external_meter_delegates_budget_while_keeping_quorum_and_per_call_caps() {
+        let m = TrustManifest::from_toml(SAMPLE_TOML).unwrap();
+        let lock = m.to_lockfile("craig", "op-secret");
+        let mut gate = Gate::open_fail_closed_with_meter(
+            SAMPLE_TOML,
+            &lock,
+            Some("op-secret"),
+            Box::new(ExternalMeter::delegated("budget::PgLedger")),
+        )
+        .unwrap();
+
+        // Multiple calls past local run ceiling succeed because PgLedger owns the wallet,
+        // while per-call cap ($1.00) is still enforced!
+        let ok_req = EffectRequest { capability: "rootsignal_research".into(), metered_micro_usd: 900_000, approvers_signed: vec![] };
+        for _ in 0..4 {
+            assert!(matches!(gate.execute(&ok_req, 50), GateOutcome::Executed { spent_micro_usd: 0, .. }));
+        }
+        let over_call = EffectRequest { capability: "rootsignal_research".into(), metered_micro_usd: 1_500_000, approvers_signed: vec![] };
+        assert!(matches!(gate.execute(&over_call, 50), GateOutcome::Denied(msg) if msg.contains("budget::PgLedger")));
+    }
+
+    #[test]
+    fn queue_store_enforces_distinct_authorized_quorum() {
+        let store = InMemoryQueueStore::default();
+        store
+            .enqueue(HeldItem {
+                id: "hold-1".into(),
+                workflow: "omono-client-broadsheet".into(),
+                capability: "qa_factcheck_pool".into(),
+                title: "Minneapolis Rollup #42".into(),
+                reason: "irreversible".into(),
+                required_approvers: vec!["maya".into(), "alex".into(), "priya".into()],
+                needed_quorum: 2,
+                signed_approvers: vec![],
+                payload: serde_json::json!({"edition": 42}),
+                attestation: None,
+                rejection_reason: None,
+                status: HeldStatus::Pending,
+            })
+            .unwrap();
+
+        // Unauthorized approver rejected
+        assert!(store.record_signature("hold-1", "rogue_agent", "at1:bad").is_err());
+
+        // First valid approver keeps item Pending (1/2)
+        let after_1 = store.record_signature("hold-1", "maya", "at1:aaa").unwrap();
+        assert_eq!(after_1.status, HeldStatus::Pending);
+        assert_eq!(after_1.signed_approvers, vec!["maya"]);
+
+        // Same approver signing twice does NOT reach quorum 2
+        let after_dup = store.record_signature("hold-1", "maya", "at1:aaa2").unwrap();
+        assert_eq!(after_dup.status, HeldStatus::Pending);
+        assert_eq!(after_dup.signed_approvers.len(), 1);
+
+        // Second distinct approver reaches quorum 2 -> Approved
+        let after_2 = store.record_signature("hold-1", "alex", "at1:bbb").unwrap();
+        assert_eq!(after_2.status, HeldStatus::Approved);
+        assert_eq!(after_2.signed_approvers, vec!["maya", "alex"]);
     }
 }

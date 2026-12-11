@@ -29,10 +29,19 @@ An AI coding agent editing a repository can silently delete a runtime check, wid
 
 | Crate | Purpose | Who Uses It |
 |---|---|---|
-| [`airail-gate`](crates/airail-gate) | `TrustManifest`, `trust.lock` ratchet, `Private<T>`/`Public<T>`/`declassify()`, metered `Gate`, `irreversible` holds, stratified random audit, calibrated `bar` checks | **All apps** (Unplug, Omono, Root Signal, Mothership) |
-| [`airail-sidecar`](crates/airail-sidecar) | Embeddable Behind-the-Curtain & QA Pool Sidecar UI (SMS preview, live section locking, overnight stale-data merge, live ratchet check) | **Omono**, **Unplug**, **Mothership** |
+| [`airail-gate`](crates/airail-gate) | `TrustManifest`, `trust.lock` ratchet + `protected_files` sealing, `Private<T>`/`Public<T>`/`declassify()`, `Gate` + pluggable `Meter` (`LocalMeter` / `ExternalMeter`), pluggable `QueueStore`, stratified random audit, calibrated `bar` checks | **All apps** (Unplug, Omono, Root Signal, Mothership) |
+| [`airail-sidecar`](crates/airail-sidecar) | Embeddable Behind-the-Curtain & QA Pool Sidecar UI (`serve_with_store` over any `QueueStore` + `/api/queue/*` endpoints, SMS preview, live section locking, overnight stale-data merge, live ratchet check) | **Omono**, **Unplug**, **Mothership** |
 | [`airail-fence`](crates/airail-fence) | Optional macOS `sandbox-exec` (Seatbelt) profile compiler & live 7-probe kernel canary verifier driven by `[fence]` in `trust.toml` | **Mothership** / shell-capable agents only |
 | [`airail-cli`](crates/airail-cli) | Single `airail` binary: `check`, `sign`, `test-walls`, `audit`, `dev` | Local dev & CI |
+
+### Adoption Matrix (Zero Duplication with Existing Walls)
+
+| Repo | What You Drop In | What Stays Native |
+|---|---|---|
+| **Root Signal** | `trust.toml` (`protected_files` over `modules/ci/` + `modules/dev/xtask/`) + signed `trust.lock` | `organ-edges.toml`, `xtask`, `fourthplaces/shared::budget` |
+| **Omono** | `trust.lock` (`protected_files` over `blocks.toml`, `scripts/check-blocks.py`, `is_query_safe.json`) + `airail-sidecar` (`serve_with_store` over Postgres `QueueStore`) + `ExternalMeter::delegated("budget::PgLedger")` | `blocks.toml`, `budget::PgLedger`, `ScreenedWords`, `VerifiedQuote`, `briefs_synth.rs` |
+| **Unplug** | Full `airail-gate` (`LocalMeter` + `Private<T>` + `airail_gate::bar`) + `airail-sidecar` on `space-host` publish | Existing `library` / `shape` / `renderer` pipeline |
+| **Mothership** | Full `airail-gate` + `airail-sidecar` + `airail-fence` (`[fence]` macOS Seatbelt kernel walls) | Host runtime |
 
 ---
 
@@ -98,21 +107,28 @@ pub fn extract_query(note: Private<JournalNote>) -> Public<String> {
 }
 ```
 
-**In your host crate** (fail-closed startup + metered execution + human holds):
+**In your host crate** (fail-closed startup + pluggable `Meter` + durable `QueueStore`):
 
 ```rust
-use airail_gate::{EffectRequest, Gate, GateOutcome};
+use airail_gate::{EffectRequest, ExternalMeter, Gate, GateOutcome};
 
 // Refuses to boot if `trust.toml` widens beyond signed `trust.lock`!
-let mut gate = Gate::open_fail_closed(toml_src, lock_src, Some(&operator_key))?;
+// Use `Gate::open_fail_closed(...)` for standalone `LocalMeter`, OR delegate spend
+// to `fourthplaces/shared::budget::PgLedger` so Omono never maintains two ledgers:
+let mut gate = Gate::open_fail_closed_with_meter(
+    toml_src,
+    lock_src,
+    Some(&operator_key),
+    Box::new(ExternalMeter::delegated("budget::PgLedger")),
+)?;
 
 match gate.execute(&EffectRequest {
-    capability: "unplug_mint_edition".into(),
+    capability: "omono_publish_broadsheet".into(),
     metered_micro_usd: 0,
     approvers_signed: vec![],
 }, audit_roll) {
     GateOutcome::HeldForHumanApproval { required_approvers, needed_quorum, .. } => {
-        // Park in `shared::durable` and show in `airail-sidecar` / SMS!
+        // Persist via your Postgres `QueueStore` and serve in `airail_sidecar::serve_with_store(...)`!
     }
     GateOutcome::HeldForStratifiedAudit { .. } => {
         // Permanent random human check — silence NEVER counts as approval!
@@ -122,9 +138,26 @@ match gate.execute(&EffectRequest {
 }
 ```
 
+**Guard-only lockfile (e.g., locking Root Signal's `ci/` + `dev/xtask/` or Omono's `blocks.toml`):**
+
+```toml
+# 7-line fail-closed guard lock ($0 budget, 0 capabilities; seals SHA-256 of every listed file/dir)
+version = 1
+workflow = "rootsignal-guards"
+protected_files = [
+  "modules/ci/organ-edges.toml",
+  "modules/ci/organ-status.toml",
+  "modules/dev/xtask",
+]
+```
+
 **In CI + `.github/CODEOWNERS`:**
 
 ```sh
+# Verifies trust.toml ratchet + SHA-256 of every path in `protected_files`:
+./target/release/airail check trust.toml --root .
+
+# Plus ambient-authority check for Sans-I/O workflow crates:
 node scripts/check-trust-walls.mjs \
   --workflow crates/my-workflow \
   --trust trust.toml \
@@ -140,16 +173,17 @@ Lock `trust.toml`, `trust.lock`, `scripts/check-trust-walls.mjs`, and `.github/w
 
 | Command | What It Does | Exit Codes |
 |---|---|---|
-| `airail check <trust.toml> [--lock <file>]` | Validates `trust.toml` (`deny_unknown_fields`), verifies `trust.lock`, prints plain-English 6-line `trust diff` | `0` identical/tightened · `3` widened (blocked) · `4` tampered lock |
-| `airail sign <trust.toml> [--lock <file>] [--signer name]` | Signs and writes tamper-checked `trust.lock` | `0` signed |
+| `airail check <trust.toml> [--lock <file>] [--root <dir>]` | Validates `trust.toml` (`deny_unknown_fields`), verifies `trust.lock` + all `protected_files` SHA-256 hashes, prints plain-English 6-line `trust diff` | `0` identical/tightened · `3` widened or protected file modified (blocked) · `4` tampered lock |
+| `airail sign <trust.toml> [--lock <file>] [--root <dir>] [--signer name]` | Signs and writes tamper-checked `trust.lock` (sealing all `protected_files`) | `0` signed |
 | `airail test-walls <trust.toml>` | Compiles `[fence]` to macOS Seatbelt `.sb` and runs **7 live kernel canary probes** (`control.rw_ok`, `.env`, `$HOME/.ssh`, `$HOME/Documents`, `/Volumes`, `pbpaste`, `1.1.1.1`) | `0` all walls verified · `1` breach |
 | `airail audit <dir>` | Runs calibrated `airail_gate::bar` checks over historical `*.pages.json` broadsheets to measure false-positive rate before shipping rules | `0` audit printed |
-| `airail dev <trust.toml> [--port 4180]` | Launches the live Human-in-the-Loop Sidecar UI (`http://127.0.0.1:4180`) | runs HTTP server |
+| `airail dev <trust.toml> [--port 4180]` | Launches the live Human-in-the-Loop Sidecar UI (`http://127.0.0.1:4180`) + `/api/queue` endpoints | runs HTTP server |
 
 ---
 
 ## Included Examples
 
+- [`examples/repo-guards.trust.toml`](examples/repo-guards.trust.toml) — 7-line guard-only lockfile sealing `protected_files` (`scripts/check-trust-walls.mjs`) against coding-agent tampering (the pattern for Root Signal `ci/` + `dev/xtask/` and Omono `blocks.toml`).
 - [`examples/unplug-publish.trust.toml`](examples/unplug-publish.trust.toml) — Unplug broadsheet publish (`Private<T>` journal isolation, `allowed_declassify_sites = 1`, `\$2.50` metered ceiling, irreversible edition hold).
 - [`examples/omono-curtain.trust.toml`](examples/omono-curtain.trust.toml) — Omono Tim’s Behind-the-Curtain + 40-person QA pool (`quorum = 2`, quiet hours, `72h` TTL, `merge_preserving_locks`).
 - [`examples/mothership.trust.toml`](examples/mothership.trust.toml) — Mothership autonomous agent with `[fence]` macOS Seatbelt wall (`rw_paths`, `hide_globs`, `forbid_paths`, `allow_domains`, `deny_desktop`).

@@ -33,6 +33,8 @@ name = "airail-sidecar"
 version = "0.2.0"
 dependencies = [
  "airail-gate",
+ "serde",
+ "serde_json",
 ]
 
 [[package]]

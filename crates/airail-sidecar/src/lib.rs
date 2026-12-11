@@ -7,12 +7,30 @@ use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::sync::{Arc, Mutex};
 
-use airail_gate::{sha256_hex, Gate, TrustManifest};
+use airail_gate::{sha256_hex, Gate, HeldItem, InMemoryQueueStore, QueueStore, TrustManifest};
+use serde::Deserialize;
 
 struct SidecarState {
     file_name: String,
     toml_source: String,
     manifest: TrustManifest,
+    store: Arc<dyn QueueStore>,
+}
+
+#[derive(Deserialize)]
+struct ApproveBody {
+    id: String,
+    approver: String,
+    #[serde(default)]
+    attestation: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct RejectBody {
+    id: String,
+    approver: String,
+    #[serde(default)]
+    reason: String,
 }
 
 fn json_escape(s: &str) -> String {
@@ -87,6 +105,95 @@ fn handle_client(mut stream: TcpStream, state: Arc<Mutex<SidecarState>>) {
             );
             send_response(&mut stream, "200 OK", "application/json", &payload);
         }
+        ("GET", "/api/queue") => {
+            let store = Arc::clone(&state.lock().unwrap().store);
+            match store.list() {
+                Ok(items) => {
+                    let json = serde_json::to_string(&items).unwrap_or_else(|_| "[]".into());
+                    send_response(&mut stream, "200 OK", "application/json", &json);
+                }
+                Err(e) => send_response(
+                    &mut stream,
+                    "500 Internal Server Error",
+                    "application/json",
+                    &format!("{{\"error\":\"{}\"}}", json_escape(&e)),
+                ),
+            }
+        }
+        ("POST", "/api/queue/enqueue") => {
+            let store = Arc::clone(&state.lock().unwrap().store);
+            match serde_json::from_str::<HeldItem>(body) {
+                Ok(item) => match store.enqueue(item) {
+                    Ok(()) => send_response(&mut stream, "200 OK", "application/json", "{\"ok\":true}"),
+                    Err(e) => send_response(
+                        &mut stream,
+                        "400 Bad Request",
+                        "application/json",
+                        &format!("{{\"error\":\"{}\"}}", json_escape(&e)),
+                    ),
+                },
+                Err(e) => send_response(
+                    &mut stream,
+                    "400 Bad Request",
+                    "application/json",
+                    &format!("{{\"error\":\"invalid HeldItem JSON: {}\"}}", json_escape(&e.to_string())),
+                ),
+            }
+        }
+        ("POST", "/api/queue/approve") => {
+            let store = Arc::clone(&state.lock().unwrap().store);
+            match serde_json::from_str::<ApproveBody>(body) {
+                Ok(req) => {
+                    let att = req.attestation.unwrap_or_else(|| {
+                        format!(
+                            "at1:{}",
+                            sha256_hex(format!("airail-approve|{}|{}", req.id, req.approver).as_bytes())
+                        )
+                    });
+                    match store.record_signature(&req.id, &req.approver, &att) {
+                        Ok(updated) => {
+                            let json = serde_json::to_string(&updated).unwrap_or_else(|_| "{}".into());
+                            send_response(&mut stream, "200 OK", "application/json", &json);
+                        }
+                        Err(e) => send_response(
+                            &mut stream,
+                            "400 Bad Request",
+                            "application/json",
+                            &format!("{{\"error\":\"{}\"}}", json_escape(&e)),
+                        ),
+                    }
+                }
+                Err(e) => send_response(
+                    &mut stream,
+                    "400 Bad Request",
+                    "application/json",
+                    &format!("{{\"error\":\"invalid approve JSON: {}\"}}", json_escape(&e.to_string())),
+                ),
+            }
+        }
+        ("POST", "/api/queue/reject") => {
+            let store = Arc::clone(&state.lock().unwrap().store);
+            match serde_json::from_str::<RejectBody>(body) {
+                Ok(req) => match store.reject(&req.id, &req.approver, &req.reason) {
+                    Ok(updated) => {
+                        let json = serde_json::to_string(&updated).unwrap_or_else(|_| "{}".into());
+                        send_response(&mut stream, "200 OK", "application/json", &json);
+                    }
+                    Err(e) => send_response(
+                        &mut stream,
+                        "400 Bad Request",
+                        "application/json",
+                        &format!("{{\"error\":\"{}\"}}", json_escape(&e)),
+                    ),
+                },
+                Err(e) => send_response(
+                    &mut stream,
+                    "400 Bad Request",
+                    "application/json",
+                    &format!("{{\"error\":\"invalid reject JSON: {}\"}}", json_escape(&e.to_string())),
+                ),
+            }
+        }
         ("POST", "/api/test-ratchet") => {
             // Live proof against `airail-gate`: simulate a coding agent widening budget 3x
             // and dropping human approval without Passkey re-signing!
@@ -121,7 +228,26 @@ fn handle_client(mut stream: TcpStream, state: Arc<Mutex<SidecarState>>) {
     }
 }
 
+/// Launches the Sidecar UI using the default in-memory [`QueueStore`] (for `airail dev`).
 pub fn serve(file_name: String, toml_source: String, manifest: TrustManifest, port: u16) -> Result<(), String> {
+    serve_with_store(
+        file_name,
+        toml_source,
+        manifest,
+        Arc::new(InMemoryQueueStore::default()),
+        port,
+    )
+}
+
+/// Launches the Sidecar UI backed by a host-provided durable [`QueueStore`]
+/// (e.g., Postgres / `shared::durable` in Omono so Tim's holds survive restarts across days).
+pub fn serve_with_store(
+    file_name: String,
+    toml_source: String,
+    manifest: TrustManifest,
+    store: Arc<dyn QueueStore>,
+    port: u16,
+) -> Result<(), String> {
     let addr = format!("127.0.0.1:{port}");
     let listener = TcpListener::bind(&addr).map_err(|e| format!("failed to bind {addr}: {e}"))?;
     println!("Air Rail Sidecar (`airail dev`) live at http://{addr}");
@@ -134,6 +260,7 @@ pub fn serve(file_name: String, toml_source: String, manifest: TrustManifest, po
         file_name,
         toml_source,
         manifest,
+        store,
     }));
     for incoming in listener.incoming() {
         if let Ok(stream) = incoming {

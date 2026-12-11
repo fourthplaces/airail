@@ -11,7 +11,9 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
-use airail_gate::{bar, RatchetVerdict, TrustManifest};
+use airail_gate::{
+    bar, hash_protected_paths, verify_protected_files, RatchetVerdict, TrustManifest,
+};
 
 const DEFAULT_DEMO_SECRET: &str = "airail-local-operator-key-set-AIRAIL_OPERATOR_KEY-in-ci";
 
@@ -38,11 +40,11 @@ fn usage() {
     eprintln!(
         "airail v0.2 — Trust Boundaries, Human-in-the-Loop Sidecar & macOS Fences\n\
          Usage:\n\
-         \x20 airail check      <trust.toml> [--lock <file>]                  Validate trust.toml & diff against signed lock\n\
-         \x20 airail sign       <trust.toml> [--lock <file>] [--signer name]  Sign tamper-checked trust.lock\n\
-         \x20 airail test-walls <trust.toml>                                  Run 7 live macOS sandbox-exec kernel canary probes\n\
-         \x20 airail audit      <dir>                                         Measure calibrated bar flags over historical *.pages.json\n\
-         \x20 airail dev        <trust.toml> [--port 4180]                    Launch live Human-in-the-Loop Sidecar UI"
+         \x20 airail check      <trust.toml> [--lock <file>] [--root <dir>]           Validate trust.toml, diff against signed lock & verify protected_files\n\
+         \x20 airail sign       <trust.toml> [--lock <file>] [--root <dir>] [--signer name]  Sign tamper-checked trust.lock (sealing protected_files)\n\
+         \x20 airail test-walls <trust.toml>                                          Run 7 live macOS sandbox-exec kernel canary probes\n\
+         \x20 airail audit      <dir>                                                 Measure calibrated bar flags over historical *.pages.json\n\
+         \x20 airail dev        <trust.toml> [--port 4180]                            Launch live Human-in-the-Loop Sidecar UI"
     );
 }
 
@@ -63,6 +65,9 @@ fn main() -> ExitCode {
             let lock_path = find_flag(&args, "--lock")
                 .map(PathBuf::from)
                 .unwrap_or_else(|| default_lock_path(&toml_path));
+            let root_dir = find_flag(&args, "--root")
+                .map(PathBuf::from)
+                .unwrap_or_else(|| PathBuf::from("."));
             let toml_src = match fs::read_to_string(&toml_path) {
                 Ok(s) => s,
                 Err(e) => { eprintln!("error: failed to read `{}`: {e}", toml_path.display()); return ExitCode::from(1); }
@@ -85,12 +90,26 @@ fn main() -> ExitCode {
                 Ok(s) => s,
                 Err(e) => { eprintln!("error: failed to read `{}`: {e}", lock_path.display()); return ExitCode::from(1); }
             };
-            let (locked, _signer) = match TrustManifest::parse_lockfile(&lock_src, Some(&operator_secret())) {
+            let signed = match TrustManifest::parse_lockfile_full(&lock_src, Some(&operator_secret())) {
                 Ok(x) => x,
                 Err(e) => { eprintln!("LOCKFILE ERROR ({}): {e}", lock_path.display()); return ExitCode::from(4); }
             };
-            print!("{}", manifest.render_plain_english_diff(&locked));
-            match manifest.diff_against(&locked) {
+            print!("{}", manifest.render_plain_english_diff(&signed.manifest));
+            let prot_violations =
+                verify_protected_files(&root_dir, &signed.protected_hashes, &manifest.protected_files);
+            if !prot_violations.is_empty() {
+                println!("\nPROTECTED GUARD FILES — BLOCKED (Passkey re-sign required):");
+                for v in &prot_violations {
+                    println!("  • {v}");
+                }
+                return ExitCode::from(3);
+            } else if !signed.protected_hashes.is_empty() {
+                println!(
+                    "Protected guard files: {} file(s) verified intact.",
+                    signed.protected_hashes.len()
+                );
+            }
+            match manifest.diff_against(&signed.manifest) {
                 RatchetVerdict::Widened(_) => ExitCode::from(3),
                 _ => ExitCode::SUCCESS,
             }
@@ -101,6 +120,9 @@ fn main() -> ExitCode {
             let lock_path = find_flag(&args, "--lock")
                 .map(PathBuf::from)
                 .unwrap_or_else(|| default_lock_path(&toml_path));
+            let root_dir = find_flag(&args, "--root")
+                .map(PathBuf::from)
+                .unwrap_or_else(|| PathBuf::from("."));
             let signer = find_flag(&args, "--signer").unwrap_or_else(|| "craig".to_string());
             let toml_src = match fs::read_to_string(&toml_path) {
                 Ok(s) => s,
@@ -110,15 +132,20 @@ fn main() -> ExitCode {
                 Ok(m) => m,
                 Err(e) => { eprintln!("ERROR: {e}"); return ExitCode::from(1); }
             };
+            let protected_hashes = match hash_protected_paths(&root_dir, &manifest.protected_files) {
+                Ok(h) => h,
+                Err(e) => { eprintln!("PROTECTED PATH ERROR: {e}"); return ExitCode::from(1); }
+            };
             println!("{}\n", manifest.render_summary_card());
-            let lock = manifest.to_lockfile(&signer, &operator_secret());
+            let lock = manifest.to_lockfile_with_protected(&protected_hashes, &signer, &operator_secret());
             if let Err(e) = fs::write(&lock_path, lock) {
                 eprintln!("error: failed to write `{}`: {e}", lock_path.display());
                 return ExitCode::from(1);
             }
             println!(
-                "SIGNED: wrote `{}` by `{signer}` (sha256:{}).",
+                "SIGNED: wrote `{}` by `{signer}` ({} protected file(s) sealed · sha256:{}).",
                 lock_path.display(),
+                protected_hashes.len(),
                 &manifest.digest()[..12]
             );
             ExitCode::SUCCESS
