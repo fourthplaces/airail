@@ -20,7 +20,7 @@ max_call_micro_usd = 200000
 [capabilities.qa_factcheck_pool]
 egress_label = "workspace"
 irreversible = false
-approvers = ["qa_pool_40", "maya", "alex", "priya"]
+approvers = ["pool:qa"]               # scales to any N reviewers (e.g., pool:qa/maya, pool:qa/alex)
 quorum = 2
 channels = ["sidecar:qa-queue"]
 ttl = "24h"

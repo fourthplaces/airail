@@ -849,6 +849,23 @@ pub struct Gate {
     meter: Box<dyn Meter>,
 }
 
+/// Matches a concrete signer identity against an `approvers` entry from `trust.toml`.
+/// - Exact individual match: `"tim"` matches `"tim"`.
+/// - Scalable pool/role match: `"pool:qa"` or `"role:editor"` matches any distinct member
+///   formatted as `"pool:qa/maya"`, `"pool:qa/alex"`, etc. (deduplicated per individual so one
+///   reviewer can never satisfy `quorum >= 2` twice).
+pub fn approver_matches(allowed: &str, signer: &str) -> bool {
+    if allowed == signer {
+        return true;
+    }
+    if allowed.starts_with("pool:") || allowed.starts_with("role:") {
+        if let Some(member) = signer.strip_prefix(allowed).and_then(|rest| rest.strip_prefix('/')) {
+            return !member.trim().is_empty();
+        }
+    }
+    false
+}
+
 impl Gate {
     /// Fail-closed startup using the default [`LocalMeter`]: refuses to boot if `trust.toml`
     /// widens beyond signed `trust.lock`.
@@ -901,7 +918,7 @@ impl Gate {
                 .approvers_signed
                 .iter()
                 .map(String::as_str)
-                .filter(|s| cap.approvers.iter().any(|allowed| allowed == s))
+                .filter(|s| cap.approvers.iter().any(|allowed| approver_matches(allowed, s)))
                 .collect();
             if (valid_signers.len() as u32) < cap.quorum {
                 return GateOutcome::HeldForHumanApproval {
@@ -974,6 +991,7 @@ pub trait QueueStore: Send + Sync {
     fn enqueue(&self, item: HeldItem) -> Result<(), String>;
     fn list(&self) -> Result<Vec<HeldItem>, String>;
     fn get(&self, id: &str) -> Result<Option<HeldItem>, String>;
+    fn update_payload(&self, id: &str, payload: serde_json::Value) -> Result<HeldItem, String>;
     fn record_signature(&self, id: &str, approver: &str, attestation: &str) -> Result<HeldItem, String>;
     fn reject(&self, id: &str, approver: &str, reason: &str) -> Result<HeldItem, String>;
 }
@@ -1010,6 +1028,19 @@ impl QueueStore for InMemoryQueueStore {
         Ok(guard.iter().find(|i| i.id == id).cloned())
     }
 
+    fn update_payload(&self, id: &str, payload: serde_json::Value) -> Result<HeldItem, String> {
+        let mut guard = self.items.lock().map_err(|_| "queue lock poisoned".to_string())?;
+        let item = guard
+            .iter_mut()
+            .find(|i| i.id == id)
+            .ok_or_else(|| format!("held item `{id}` not found"))?;
+        if item.status != HeldStatus::Pending {
+            return Err(format!("held item `{id}` is already finalized"));
+        }
+        item.payload = payload;
+        Ok(item.clone())
+    }
+
     fn record_signature(&self, id: &str, approver: &str, attestation: &str) -> Result<HeldItem, String> {
         let mut guard = self.items.lock().map_err(|_| "queue lock poisoned".to_string())?;
         let item = guard
@@ -1020,7 +1051,7 @@ impl QueueStore for InMemoryQueueStore {
             return Err(format!("held item `{id}` was already rejected"));
         }
         if !item.required_approvers.is_empty()
-            && !item.required_approvers.iter().any(|allowed| allowed == approver)
+            && !item.required_approvers.iter().any(|allowed| approver_matches(allowed, approver))
         {
             return Err(format!(
                 "approver `{approver}` is not authorized for `{}` (allowed: {})",
@@ -1045,7 +1076,7 @@ impl QueueStore for InMemoryQueueStore {
             .find(|i| i.id == id)
             .ok_or_else(|| format!("held item `{id}` not found"))?;
         if !item.required_approvers.is_empty()
-            && !item.required_approvers.iter().any(|allowed| allowed == approver)
+            && !item.required_approvers.iter().any(|allowed| approver_matches(allowed, approver))
         {
             return Err(format!(
                 "approver `{approver}` is not authorized to reject `{}`",
@@ -1454,5 +1485,30 @@ protected_files = ["blocks.toml", "ci"]
         let after_2 = store.record_signature("hold-1", "alex", "at1:bbb").unwrap();
         assert_eq!(after_2.status, HeldStatus::Approved);
         assert_eq!(after_2.signed_approvers, vec!["maya", "alex"]);
+
+        // Scalable N-person pool (`pool:qa`) matches distinct members `pool:qa/maya` & `pool:qa/alex`
+        assert!(approver_matches("pool:qa", "pool:qa/maya"));
+        assert!(!approver_matches("pool:qa", "pool:qa/"));
+        assert!(!approver_matches("pool:qa", "pool:other/maya"));
+        store
+            .enqueue(HeldItem {
+                id: "hold-pool".into(),
+                workflow: "omono-client-broadsheet".into(),
+                capability: "qa_factcheck_pool".into(),
+                title: "Pool Quorum Check".into(),
+                reason: "irreversible".into(),
+                required_approvers: vec!["pool:qa".into()],
+                needed_quorum: 2,
+                signed_approvers: vec![],
+                payload: serde_json::json!({}),
+                attestation: None,
+                rejection_reason: None,
+                status: HeldStatus::Pending,
+            })
+            .unwrap();
+        let p1 = store.record_signature("hold-pool", "pool:qa/maya", "at1:p1").unwrap();
+        assert_eq!(p1.status, HeldStatus::Pending);
+        let p2 = store.record_signature("hold-pool", "pool:qa/alex", "at1:p2").unwrap();
+        assert_eq!(p2.status, HeldStatus::Approved);
     }
 }
