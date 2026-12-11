@@ -6,6 +6,7 @@
 //!   rail dev   <file.rail> [--catalog <host.catalog.rail>] [--port 4180]
 
 mod dev_server;
+mod test_walls;
 
 use std::env;
 use std::fs;
@@ -15,6 +16,8 @@ use std::process::ExitCode;
 use airail_codegen::emit_all;
 use airail_core::{compile, compile_with_catalog};
 use airail_core::contract::{ContractDiffStatus, TrustContract};
+use airail_core::migrate::analyze_migration;
+use airail_sim::verify::verify_exhaustive;
 use airail_sim::{run_simulation, SimConfig};
 
 fn lock_path_for(rail_file: &Path) -> PathBuf {
@@ -31,11 +34,14 @@ fn usage() {
     eprintln!(
         "Air Rail (`rail`) v0.2.0 (Hardened)\n\
          Usage:\n\
-         \x20 rail check <file.rail> [--catalog <c.rail>]   Parse, proof-typecheck, print 6-line Trust Contract & diff lockfile\n\
-         \x20 rail sign  <file.rail> [--catalog <c.rail>]   Sign and write tamper-checked <name>.contract.lock\n\
-         \x20 rail sim   <file.rail> [--scenarios N]        Run deterministic state-machine model check\n\
-         \x20 rail build <file.rail> [--out <dir>]          Emit phantom-typed Rust, TS, Paperclip (.pc), and hardened Seatbelt (.sb)\n\
-         \x20 rail dev   <file.rail> [--port 4180]          Launch live Air Rail Sidecar (Tim's Curtain + QA Pool + Sim)"
+         \x20 rail check      <file.rail> [--catalog <c.rail>]  Parse, proof-typecheck, 6-line Trust Contract & diff lockfile\n\
+         \x20 rail sign       <file.rail> [--catalog <c.rail>]  Sign and write tamper-checked <name>.contract.lock\n\
+         \x20 rail verify     <file.rail> [--catalog <c.rail>]  Exhaustive BFS state-space proof (100% reachable states)\n\
+         \x20 rail migrate    <v1.rail>   <v2.rail>             Prove zero-ReplayMismatch migration for parked multi-day runs\n\
+         \x20 rail test-walls <file.rail>                       Run REAL live macOS sandbox-exec kernel wall canary probes\n\
+         \x20 rail sim        <file.rail> [--scenarios N]       Run seeded state-machine simulation\n\
+         \x20 rail build      <file.rail> [--out <dir>]         Emit Rust, TypeScript, Paperclip (.pc), and Seatbelt (.sb)\n\
+         \x20 rail dev        <file.rail> [--port 4180]         Launch live Air Rail Sidecar (Tim's Curtain + QA Pool + Sim)"
     );
 }
 
@@ -158,6 +164,57 @@ fn main() -> ExitCode {
             println!("SIGNED: wrote `{}` (sha256:{}).", lock_path.display(), &contract.digest[..12]);
             ExitCode::SUCCESS
         }
+
+        "verify" => {
+            let report = verify_exhaustive(&verified);
+            print!("{}", report.render_summary());
+            if report.all_proven() {
+                ExitCode::SUCCESS
+            } else {
+                ExitCode::from(1)
+            }
+        }
+
+        "migrate" => {
+            if args.len() < 4 {
+                eprintln!("error: `rail migrate` requires `<v1.rail> <v2.rail>`");
+                return ExitCode::from(2);
+            }
+            let file_v2 = PathBuf::from(&args[3]);
+            let src_v2 = match fs::read_to_string(&file_v2) {
+                Ok(s) => s,
+                Err(e) => {
+                    eprintln!("error: failed to read `{}`: {e}", file_v2.display());
+                    return ExitCode::from(1);
+                }
+            };
+            let verified_v2 = match compile(&src_v2) {
+                Ok(v) => v,
+                Err(errs) => {
+                    eprintln!("AIR RAIL COMPILE FAILED in `{}`:", file_v2.display());
+                    for e in errs {
+                        eprintln!("  {e}");
+                    }
+                    return ExitCode::from(1);
+                }
+            };
+            let plan = analyze_migration(&verified, &verified_v2);
+            print!("{}", plan.render_report());
+            if plan.has_breaking() {
+                ExitCode::from(3)
+            } else {
+                ExitCode::SUCCESS
+            }
+        }
+
+        "test-walls" => match test_walls::run_live_wall_tests(&verified) {
+            Ok(true) => ExitCode::SUCCESS,
+            Ok(false) => ExitCode::from(1),
+            Err(e) => {
+                eprintln!("error: {e}");
+                ExitCode::from(1)
+            }
+        },
 
         "sim" => {
             let mut cfg = SimConfig::default();

@@ -278,12 +278,16 @@ fn check_internal(
         let mut step_names = BTreeSet::new();
         let mut prev_was_human_park = false;
         let mut track_base_cost = 0u64;
-        let mut loopable_cost = 0u64;
+        let mut step_costs_by_index: Vec<u64> = Vec::new();
+        let mut node_index_by_name: BTreeMap<String, usize> = BTreeMap::new();
+        let mut back_edges: Vec<(usize, usize)> = Vec::new(); // (target_idx, origin_idx)
 
-        for node in &track.nodes {
+        for (node_idx, node) in track.nodes.iter().enumerate() {
+            node_index_by_name.insert(node.name().to_string(), node_idx);
             match node {
                 Node::Step(step) => {
                     step_names.insert(step.name.clone());
+                    step_costs_by_index.push(step.cost_cents);
 
                     let svc_seal = seals.get(&step.service).copied();
                     if svc_seal.is_none() {
@@ -555,6 +559,20 @@ fn check_internal(
                                 span: undo.span,
                             });
                         }
+                        // Round-2 fix: validate every argument in `undo { svc.op(args...) }` is in scope!
+                        for uarg in &undo.arg_refs {
+                            if uarg != &step.name && !env.contains_key(uarg) && !seals.contains_key(uarg) {
+                                errors.push(Diagnostic {
+                                    code: "E605",
+                                    message: format!(
+                                        "`undo` on step `{}` references unknown value `{uarg}`",
+                                        step.name
+                                    ),
+                                    hint: Some("pass an in-scope parameter, prior node, or this step's own output".into()),
+                                    span: undo.span,
+                                });
+                            }
+                        }
                         if let Some(spec) = op_spec {
                             if let Some(expected_undo) = &spec.undo_op {
                                 if &undo.op != expected_undo {
@@ -573,15 +591,15 @@ fn check_internal(
                     }
 
                     if let Some(loop_target) = &step.on_check_fail_loop {
-                        if !step_names.contains(loop_target) {
+                        if let Some(&t_idx) = node_index_by_name.get(loop_target) {
+                            back_edges.push((t_idx, node_idx));
+                        } else {
                             errors.push(Diagnostic {
                                 code: "E205",
                                 message: format!("step `{}` loops to unknown step `{loop_target}`", step.name),
                                 hint: None,
                                 span: step.span,
                             });
-                        } else {
-                            loopable_cost += step.cost_cents;
                         }
                     }
 
@@ -637,6 +655,7 @@ fn check_internal(
                 }
 
                 Node::Park(park) => {
+                    step_costs_by_index.push(0);
                     let mut switch_actors = BTreeSet::new();
                     let mut is_human_park = false;
                     for a in &park.actors {
@@ -691,7 +710,9 @@ fn check_internal(
                                 }
                             }
                             ParkAction::Loop(target) => {
-                                if !step_names.contains(target) {
+                                if let Some(&t_idx) = node_index_by_name.get(target) {
+                                    back_edges.push((t_idx, node_idx));
+                                } else {
                                     errors.push(Diagnostic {
                                         code: "E205",
                                         message: format!("switch `{}` loops to unknown step `{target}`", park.name),
@@ -786,8 +807,18 @@ fn check_internal(
             }
         }
 
+        // Round-2 fix: exact worst-case cost across ALL loop back-edges (both `step` AND `switch`!)
+        let max_cycle_cost: u64 = back_edges
+            .iter()
+            .map(|&(t_idx, o_idx)| {
+                let lo = t_idx.min(o_idx);
+                let hi = t_idx.max(o_idx).min(step_costs_by_index.len().saturating_sub(1));
+                step_costs_by_index[lo..=hi].iter().sum::<u64>()
+            })
+            .max()
+            .unwrap_or(0);
         let worst_track_cost =
-            track_base_cost + loopable_cost.saturating_mul(track.max_rounds.saturating_sub(1) as u64);
+            track_base_cost + max_cycle_cost.saturating_mul(track.max_rounds.saturating_sub(1) as u64);
         if worst_track_cost > track.budget_cents {
             errors.push(Diagnostic {
                 code: "E704",

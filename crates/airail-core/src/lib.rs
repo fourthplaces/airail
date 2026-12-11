@@ -4,6 +4,7 @@
 pub mod ast;
 pub mod checker;
 pub mod contract;
+pub mod migrate;
 pub mod parser;
 pub mod sha256;
 

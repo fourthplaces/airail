@@ -416,7 +416,7 @@ pub fn emit_seatbelt(vp: &VerifiedProgram) -> Option<String> {
             let _ = writeln!(&mut out, "(deny network-outbound)");
             let _ = writeln!(
                 &mut out,
-                "(allow network-outbound (local unix-socket \"/tmp/airail-proxy-{safe_name}.sock\"))\n"
+                "(allow network-outbound (remote unix-socket (path-literal \"/tmp/airail-proxy-{safe_name}.sock\")))\n"
             );
         }
     }

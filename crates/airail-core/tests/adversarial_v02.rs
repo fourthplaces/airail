@@ -338,3 +338,48 @@ track leak(taxes: Tainted<Pdf, private, trusted>) budget $1.00 ttl 24h rounds 2 
     assert!(errs.iter().any(|e| e.code == "E401"));
     let _ = Confidentiality::Public;
 }
+
+#[test]
+fn round2_fix_catches_switch_loop_budget_overrun_and_unknown_undo_arg() {
+    // Switch loops back to `draft` up to 3 rounds ($0.15 * 3 = $0.45 > $0.25 budget!)
+    // EVEN THOUGH `draft` itself has no `on_check_fail => loop`!
+    let switch_loop_overrun = r#"
+rail 1
+seal tim = human("tim")
+seal dotwork = service("dotwork")
+track sneak_budget budget $0.25 ttl 24h rounds 3 {
+  step draft: Draft<Board> {
+    do: dotwork.shotgun()
+    cost: $0.15
+    mutates: true
+    undo { dotwork.delete_preview(draft) }
+  }
+  switch tim_curtain: Signed<Board, tim> {
+    actor: tim
+    on: draft
+    when ship => pass
+    when revise => loop draft
+  }
+}
+"#;
+    let errs = compile(switch_loop_overrun)
+        .expect_err("Round-2 fix: switch loop back-edge must count toward worst-case budget");
+    assert!(errs.iter().any(|e| e.code == "E704"), "got: {errs:?}");
+
+    // Undo referencing nonexistent variable must fail with E605!
+    let bad_undo_arg = r#"
+rail 1
+seal dotwork = service("dotwork")
+track bad_undo budget $0.50 ttl 24h rounds 2 {
+  step draft: Draft<Board> {
+    do: dotwork.shotgun()
+    cost: $0.10
+    mutates: true
+    undo { dotwork.delete_preview(ghost_var) }
+  }
+}
+"#;
+    let errs = compile(bad_undo_arg).expect_err("Round-2 fix: unknown undo arg must fail");
+    assert!(errs.iter().any(|e| e.code == "E605"), "got: {errs:?}");
+}
+

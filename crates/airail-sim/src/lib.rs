@@ -3,6 +3,8 @@
 //! freshness basis checks, service-level signer enforcement, and reverse Saga unwind across
 //! interleaved virtual-time fault schedules — distinct from live `rail test-walls` OS canaries).
 
+pub mod verify;
+
 use std::collections::{BTreeMap, BTreeSet};
 
 use airail_core::ast::*;
