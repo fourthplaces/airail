@@ -5,7 +5,9 @@
 //!   rail build <file.rail> [--catalog <host.catalog.rail>] [--out generated/]
 //!   rail dev   <file.rail> [--catalog <host.catalog.rail>] [--port 4180]
 
+mod broadsheet_refinery;
 mod dev_server;
+mod nyt_html;
 mod test_walls;
 
 use std::env;

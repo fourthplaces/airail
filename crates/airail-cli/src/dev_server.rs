@@ -5,6 +5,8 @@ use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::sync::{Arc, Mutex};
 
+use crate::broadsheet_refinery;
+use crate::nyt_html::NYT_REFINERY_HTML;
 use airail_core::checker::VerifiedProgram;
 use airail_core::contract::TrustContract;
 use airail_core::sha256::sha256_hex;
@@ -65,6 +67,20 @@ fn handle_client(mut stream: TcpStream, state: Arc<Mutex<ServerState>>) {
     match (method, path) {
         ("GET", "/") | ("GET", "/index.html") => {
             send_response(&mut stream, "200 OK", "text/html; charset=utf-8", SIDECAR_HTML);
+        }
+        ("GET", "/nyt") => {
+            send_response(&mut stream, "200 OK", "text/html; charset=utf-8", NYT_REFINERY_HTML);
+        }
+        ("GET", "/api/nyt/refinery") => {
+            let payload = broadsheet_refinery::full_refinery_payload();
+            send_response(&mut stream, "200 OK", "application/json", &payload);
+        }
+        ("POST", "/api/nyt/probe") => {
+            let mut parts = body.split("\n---SPLIT---\n");
+            let headline = parts.next().unwrap_or("");
+            let lead = parts.next().unwrap_or("");
+            let payload = broadsheet_refinery::evaluate_live_probe(headline, lead);
+            send_response(&mut stream, "200 OK", "application/json", &payload);
         }
         ("GET", "/api/bootstrap") => {
             let st = state.lock().unwrap();
@@ -463,6 +479,7 @@ const SIDECAR_HTML: &str = r##"<!doctype html>
       <span class="pill green" id="contract-pill">loading contract…</span>
     </div>
     <div class="topbar-right">
+      <a href="/nyt" class="btn primary" style="text-decoration:none;">NYT Unsupervised Refinery →</a>
       <span class="pill" id="autonomy-pill">Earned Autonomy: 38/40 (95% · 2 runs to 30m Veto)</span>
       <label style="color:var(--muted);font-size:12px;">Signed in as:</label>
       <select id="persona" class="btn">
