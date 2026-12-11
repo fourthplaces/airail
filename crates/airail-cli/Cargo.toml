@@ -1,0 +1,14 @@
+[package]
+name = "airail-cli"
+version.workspace = true
+edition.workspace = true
+description = "The single `rail` CLI binary: check, sign, sim, and build."
+
+[[bin]]
+name = "rail"
+path = "src/main.rs"
+
+[dependencies]
+airail-core = { path = "../airail-core" }
+airail-codegen = { path = "../airail-codegen" }
+airail-sim = { path = "../airail-sim" }

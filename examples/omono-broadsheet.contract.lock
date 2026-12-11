@@ -1,0 +1,16 @@
+# rail.contract.lock — Cryptographic Trust Contract (DO NOT EDIT BY HAND)
+digest=sha256:3a3ee2e98df7392ebb4611ba52d9e1c8e56ccb014490770b098090415bca2a0c
+tracks=client_broadsheet
+human_gates=client_broadsheet.tim_curtain(tim|virtual_tim)
+allow_domains=
+rw_paths=
+forbid_paths=
+hide_globs=
+deny_desktop=
+secret_bridges=
+max_budget_cents=75
+max_ttl_hours=72
+max_rounds=3
+max_cloud_conf=workspace
+mutating_total=2
+mutating_undo=2

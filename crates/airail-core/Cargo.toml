@@ -1,0 +1,7 @@
+[package]
+name = "airail-core"
+version.workspace = true
+edition.workspace = true
+description = "Pure, zero-I/O Air Rail (.rail) parser, 3-atom proof-carrying typechecker, and Trust Contract lockfile engine."
+
+[dependencies]

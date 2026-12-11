@@ -1,0 +1,8 @@
+[package]
+name = "airail-codegen"
+version.workspace = true
+edition.workspace = true
+description = "Pure, zero-I/O polyglot code generator from verified Air Rail IR to Rust, TypeScript, Paperclip (.pc), MCP, and macOS Seatbelt (.sb)."
+
+[dependencies]
+airail-core = { path = "../airail-core" }

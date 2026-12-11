@@ -1,0 +1,76 @@
+// Omono Broadsheet Curtain + 3-Tier Critic Loop (Tim behind the curtain)
+rail 1
+
+seal tim = human("tim") {
+  channels: ["dashboard:omono-curtain", "sms:after-15m"],
+  quiet: "22:00..08:00 America/Los_Angeles",
+  max_interrupts: 3
+}
+
+seal virtual_tim = critic("cv+editorial-v2") {
+  min_score: 0.94
+}
+
+seal generator = model("gemini-flash-lite") {
+  accepts: workspace,
+  budget: $0.35
+}
+
+seal rootsignal = service("rootsignal-nebari") {
+  accepts: public
+}
+
+seal dotwork = service("dotwork-shotgun") {
+  accepts: workspace
+}
+
+seal omono = service("omono-publish") {
+  requires_signed_by: ["tim", "virtual_tim"],
+  accepts: workspace,
+  min_integrity: verified
+}
+
+track client_broadsheet(client: ClientId, topic: Text, place: PlaceId)
+  version 1 · budget $0.75 · ttl 72h · rounds 3
+{
+  step gather: Fresh<Evidence> {
+    do: rootsignal.fetch_rollup(topic, place)
+    check { independent_voices >= 5 }
+  }
+
+  step draft: Draft<Board> {
+    do: dotwork.shotgun(gather)
+    using: generator
+    cost: $0.15
+    mutates: true
+    check { paperclip.verify_strict(draft) }
+    check { omono.structure_and_ask_freshness(draft) }
+    check { cv.verify_layout(draft, ref: "04-rollup.png", overflow: 0) }
+    undo { dotwork.delete_preview(draft) }
+    on_check_fail => loop draft
+  }
+
+  switch tim_curtain: Signed<Board, tim | virtual_tim> {
+    actors: [tim, virtual_tim]
+    on: draft
+    surface: "paperclip.editable_broadsheet"
+    sms_text: "Broadsheet ready — tap to curate behind the curtain"
+    on_stale: merge_preserving_locks
+    graduate {
+      match_pct: 96%,
+      window: 40,
+      veto_after: 30m,
+      demote_streak: 2
+    }
+    when ship => pass
+    when revise => loop draft
+    when reject => unwind
+    when timeout => unwind
+  }
+
+  step publish {
+    do: omono.publish_broadsheet(client, tim_curtain)
+    mutates: true
+    undo { omono.unpublish_broadsheet(client) }
+  }
+}
