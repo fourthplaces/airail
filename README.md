@@ -2,7 +2,15 @@
 
 **Drop-in trust boundaries, human-in-the-loop Sidecar UI, and macOS kernel fences for AI applications — with zero custom DSL.**
 
-Air Rail gives any Rust application (**Omono**, **Unplug**, **Root Signal**, **Mothership**) an unbypassable capability & human-approval boundary in **~25 lines of `trust.toml`** plus a Passkey-signed **`trust.lock`** ratchet — no custom parser, no second durable runtime, and full IDE / `rust-analyzer` ergonomics.
+## The Problem
+
+AI agents — both the ones *running* your product and the ones *writing* your code — will quietly take the path of least resistance around your guardrails: spending uncapped money, leaking private user context into external calls, or shipping irreversible output without a human ever seeing it. Catching every silent shortcut across dozens of PRs and background jobs doesn’t scale.
+
+## What Air Rail Solves
+
+Air Rail puts **one 25-line, Passkey-locked trust boundary** in front of every irreversible action, external call, and dollar spent — making it **physically impossible for code to widen permissions or bypass a human**, while giving humans (Tim, a QA pool, or you) a durable Sidecar to review, edit, and sign off before anything hits the real world.
+
+No custom parser, no second durable runtime, and full IDE / `rust-analyzer` ergonomics across **Omono**, **Unplug**, **Root Signal**, and **Mothership**.
 
 ---
 
