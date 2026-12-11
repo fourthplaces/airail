@@ -1,0 +1,9 @@
+[package]
+name = "unplug-publish-workflow"
+version = "0.1.0"
+edition = "2021"
+
+# Ambient-authority rule (enforced by scripts/check-trust-walls.mjs):
+# ZERO net/fs/http/env crates allowed here. Only pure domain types + shared-gate handles.
+[dependencies]
+shared-gate = { path = "../shared-gate" }

@@ -1,0 +1,3 @@
+[workspace]
+members = ["crates/shared-gate", "crates/unplug-publish-workflow"]
+resolver = "2"

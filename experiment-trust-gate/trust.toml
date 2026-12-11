@@ -1,0 +1,24 @@
+# trust.toml — Unplug Broadsheet Publish Trust Contract (<= 40 lines, deny_unknown_fields, zero expressions)
+version = 1
+workflow = "unplug-broadsheet-publish"
+max_budget_micro_usd = 2500000      # $2.50 hard metered ceiling
+stratified_audit_pct = 10           # permanent 10% random human audit (silence NEVER counts as approval)
+allowed_declassify_sites = 1        # exact count of declassify() calls allowed in workflow crate
+
+[capabilities.rootsignal_research]
+egress_label = "public"             # rejects Private<T> at Rust compile time
+irreversible = false
+approvers = []
+max_call_micro_usd = 1000000        # $1.00 per metered search call
+
+[capabilities.unplug_synthesize]
+egress_label = "workspace"
+irreversible = false
+approvers = []
+max_call_micro_usd = 500000         # $0.50 per model call
+
+[capabilities.unplug_mint_edition]
+egress_label = "public"
+irreversible = true                 # public edition once seen by readers cannot be un-seen
+approvers = ["owner", "tim"]        # human approval required before irreversible publish
+max_call_micro_usd = 0
