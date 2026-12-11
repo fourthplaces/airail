@@ -1,6 +1,8 @@
-//! Clean recursive-descent parser for the 4-primitive `.rail` grammar.
+//! Fail-closed recursive-descent parser for `.rail` (v0.2 Hardened).
+//! Every unknown keyword or field is a hard compile error (`E022`).
+//! `undo` blocks are parsed as structured `service.op(args...)` calls (empty `undo {}` rejected!).
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 use crate::ast::*;
 
@@ -9,7 +11,7 @@ enum TokKind {
     Ident(String),
     Str(String),
     Num(String),
-    Dollar(String), // e.g., $0.75
+    Dollar(String),
     LBrace,
     RBrace,
     LParen,
@@ -23,8 +25,9 @@ enum TokKind {
     Dot,
     Eq,
     Pipe,
-    Arrow,    // =>
-    ThinArrow,// ->
+    Amp,
+    Arrow,     // =>
+    ThinArrow, // ->
     Eof,
 }
 
@@ -54,13 +57,11 @@ fn tokenize(src: &str) -> Result<Vec<Tok>, Diagnostic> {
             col = 1;
             continue;
         }
-        // Unicode middle dot `·` as optional header separator
         if src[i..].starts_with('·') {
             i += '·'.len_utf8();
             col += 1;
             continue;
         }
-        // Line comment `//`
         if ch == '/' && i + 1 < bytes.len() && bytes[i + 1] == b'/' {
             while i < bytes.len() && bytes[i] != b'\n' {
                 i += 1;
@@ -69,82 +70,32 @@ fn tokenize(src: &str) -> Result<Vec<Tok>, Diagnostic> {
         }
         let span = Span { line, col };
         match ch {
-            '{' => {
-                out.push(Tok { kind: TokKind::LBrace, span });
-                i += 1;
-                col += 1;
-            }
-            '}' => {
-                out.push(Tok { kind: TokKind::RBrace, span });
-                i += 1;
-                col += 1;
-            }
-            '(' => {
-                out.push(Tok { kind: TokKind::LParen, span });
-                i += 1;
-                col += 1;
-            }
-            ')' => {
-                out.push(Tok { kind: TokKind::RParen, span });
-                i += 1;
-                col += 1;
-            }
-            '[' => {
-                out.push(Tok { kind: TokKind::LBracket, span });
-                i += 1;
-                col += 1;
-            }
-            ']' => {
-                out.push(Tok { kind: TokKind::RBracket, span });
-                i += 1;
-                col += 1;
-            }
-            '<' => {
-                out.push(Tok { kind: TokKind::LAngle, span });
-                i += 1;
-                col += 1;
-            }
-            '>' => {
-                out.push(Tok { kind: TokKind::RAngle, span });
-                i += 1;
-                col += 1;
-            }
-            ':' => {
-                out.push(Tok { kind: TokKind::Colon, span });
-                i += 1;
-                col += 1;
-            }
-            ',' => {
-                out.push(Tok { kind: TokKind::Comma, span });
-                i += 1;
-                col += 1;
-            }
-            '.' => {
-                out.push(Tok { kind: TokKind::Dot, span });
-                i += 1;
-                col += 1;
-            }
-            '|' => {
-                out.push(Tok { kind: TokKind::Pipe, span });
-                i += 1;
-                col += 1;
-            }
+            '{' => { out.push(Tok { kind: TokKind::LBrace, span }); i += 1; col += 1; }
+            '}' => { out.push(Tok { kind: TokKind::RBrace, span }); i += 1; col += 1; }
+            '(' => { out.push(Tok { kind: TokKind::LParen, span }); i += 1; col += 1; }
+            ')' => { out.push(Tok { kind: TokKind::RParen, span }); i += 1; col += 1; }
+            '[' => { out.push(Tok { kind: TokKind::LBracket, span }); i += 1; col += 1; }
+            ']' => { out.push(Tok { kind: TokKind::RBracket, span }); i += 1; col += 1; }
+            '<' => { out.push(Tok { kind: TokKind::LAngle, span }); i += 1; col += 1; }
+            '>' => { out.push(Tok { kind: TokKind::RAngle, span }); i += 1; col += 1; }
+            ':' => { out.push(Tok { kind: TokKind::Colon, span }); i += 1; col += 1; }
+            ',' => { out.push(Tok { kind: TokKind::Comma, span }); i += 1; col += 1; }
+            '.' => { out.push(Tok { kind: TokKind::Dot, span }); i += 1; col += 1; }
+            '|' => { out.push(Tok { kind: TokKind::Pipe, span }); i += 1; col += 1; }
+            '&' => { out.push(Tok { kind: TokKind::Amp, span }); i += 1; col += 1; }
             '=' => {
                 if i + 1 < bytes.len() && bytes[i + 1] == b'>' {
                     out.push(Tok { kind: TokKind::Arrow, span });
-                    i += 2;
-                    col += 2;
+                    i += 2; col += 2;
                 } else {
                     out.push(Tok { kind: TokKind::Eq, span });
-                    i += 1;
-                    col += 1;
+                    i += 1; col += 1;
                 }
             }
             '-' => {
                 if i + 1 < bytes.len() && bytes[i + 1] == b'>' {
                     out.push(Tok { kind: TokKind::ThinArrow, span });
-                    i += 2;
-                    col += 2;
+                    i += 2; col += 2;
                 } else {
                     return Err(Diagnostic {
                         code: "E001",
@@ -155,23 +106,17 @@ fn tokenize(src: &str) -> Result<Vec<Tok>, Diagnostic> {
                 }
             }
             '"' => {
-                i += 1;
-                col += 1;
+                i += 1; col += 1;
                 let mut s = String::new();
                 while i < bytes.len() && bytes[i] != b'"' {
                     if bytes[i] == b'\\' && i + 1 < bytes.len() {
-                        i += 1;
-                        col += 1;
+                        i += 1; col += 1;
                         s.push(bytes[i] as char);
                     } else {
-                        if bytes[i] == b'\n' {
-                            line += 1;
-                            col = 0;
-                        }
+                        if bytes[i] == b'\n' { line += 1; col = 0; }
                         s.push(bytes[i] as char);
                     }
-                    i += 1;
-                    col += 1;
+                    i += 1; col += 1;
                 }
                 if i >= bytes.len() {
                     return Err(Diagnostic {
@@ -181,19 +126,14 @@ fn tokenize(src: &str) -> Result<Vec<Tok>, Diagnostic> {
                         span,
                     });
                 }
-                i += 1;
-                col += 1;
+                i += 1; col += 1;
                 out.push(Tok { kind: TokKind::Str(s), span });
             }
             '$' => {
-                i += 1;
-                col += 1;
+                i += 1; col += 1;
                 let start = i;
-                while i < bytes.len()
-                    && (bytes[i].is_ascii_digit() || bytes[i] == b'.')
-                {
-                    i += 1;
-                    col += 1;
+                while i < bytes.len() && (bytes[i].is_ascii_digit() || bytes[i] == b'.') {
+                    i += 1; col += 1;
                 }
                 let val = src[start..i].to_string();
                 if val.is_empty() {
@@ -211,8 +151,7 @@ fn tokenize(src: &str) -> Result<Vec<Tok>, Diagnostic> {
                 while i < bytes.len()
                     && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'.' || bytes[i] == b'%')
                 {
-                    i += 1;
-                    col += 1;
+                    i += 1; col += 1;
                 }
                 out.push(Tok { kind: TokKind::Num(src[start..i].to_string()), span });
             }
@@ -221,8 +160,7 @@ fn tokenize(src: &str) -> Result<Vec<Tok>, Diagnostic> {
                 while i < bytes.len()
                     && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_' || bytes[i] == b'-')
                 {
-                    i += 1;
-                    col += 1;
+                    i += 1; col += 1;
                 }
                 out.push(Tok { kind: TokKind::Ident(src[start..i].to_string()), span });
             }
@@ -237,28 +175,17 @@ fn tokenize(src: &str) -> Result<Vec<Tok>, Diagnostic> {
         }
     }
 
-    out.push(Tok {
-        kind: TokKind::Eof,
-        span: Span { line, col },
-    });
+    out.push(Tok { kind: TokKind::Eof, span: Span { line, col } });
     Ok(out)
 }
 
 fn parse_dollars_to_cents(s: &str, span: Span) -> Result<u64, Diagnostic> {
     let parts: Vec<&str> = s.split('.').collect();
     if parts.len() > 2 {
-        return Err(Diagnostic {
-            code: "E004",
-            message: format!("invalid dollar amount `${s}`"),
-            hint: None,
-            span,
-        });
+        return Err(Diagnostic { code: "E004", message: format!("invalid dollar amount `${s}`"), hint: None, span });
     }
     let dollars: u64 = parts[0].parse().map_err(|_| Diagnostic {
-        code: "E004",
-        message: format!("invalid dollar amount `${s}`"),
-        hint: None,
-        span,
+        code: "E004", message: format!("invalid dollar amount `${s}`"), hint: None, span,
     })?;
     let cents: u64 = if parts.len() == 2 {
         let frac = parts[1];
@@ -276,50 +203,32 @@ fn parse_dollars_to_cents(s: &str, span: Span) -> Result<u64, Diagnostic> {
 fn parse_duration_hours(s: &str, span: Span) -> Result<u32, Diagnostic> {
     if let Some(d) = s.strip_suffix('d') {
         return d.parse::<u32>().map(|v| v * 24).map_err(|_| Diagnostic {
-            code: "E005",
-            message: format!("invalid duration `{s}`"),
-            hint: Some("use e.g. `72h` or `7d`".into()),
-            span,
+            code: "E005", message: format!("invalid duration `{s}`"), hint: Some("use e.g. `72h` or `7d`".into()), span,
         });
     }
     if let Some(h) = s.strip_suffix('h') {
         return h.parse::<u32>().map_err(|_| Diagnostic {
-            code: "E005",
-            message: format!("invalid duration `{s}`"),
-            hint: Some("use e.g. `72h` or `7d`".into()),
-            span,
+            code: "E005", message: format!("invalid duration `{s}`"), hint: Some("use e.g. `72h` or `7d`".into()), span,
         });
     }
     s.parse::<u32>().map_err(|_| Diagnostic {
-        code: "E005",
-        message: format!("invalid duration `{s}`"),
-        hint: Some("use e.g. `72h` or `7d`".into()),
-        span,
+        code: "E005", message: format!("invalid duration `{s}`"), hint: Some("use e.g. `72h` or `7d`".into()), span,
     })
 }
 
 fn parse_duration_mins(s: &str, span: Span) -> Result<u32, Diagnostic> {
     if let Some(m) = s.strip_suffix('m') {
         return m.parse::<u32>().map_err(|_| Diagnostic {
-            code: "E005",
-            message: format!("invalid minute duration `{s}`"),
-            hint: None,
-            span,
+            code: "E005", message: format!("invalid minute duration `{s}`"), hint: None, span,
         });
     }
     if let Some(h) = s.strip_suffix('h') {
         return h.parse::<u32>().map(|v| v * 60).map_err(|_| Diagnostic {
-            code: "E005",
-            message: format!("invalid duration `{s}`"),
-            hint: None,
-            span,
+            code: "E005", message: format!("invalid duration `{s}`"), hint: None, span,
         });
     }
     s.parse::<u32>().map_err(|_| Diagnostic {
-        code: "E005",
-        message: format!("invalid duration `{s}`"),
-        hint: None,
-        span,
+        code: "E005", message: format!("invalid duration `{s}`"), hint: None, span,
     })
 }
 
@@ -367,6 +276,20 @@ impl Parser {
         }
     }
 
+    fn expect_bool(&mut self, ctx: &str) -> Result<bool, Diagnostic> {
+        let (s, span) = self.expect_ident(ctx)?;
+        match s.as_str() {
+            "true" => Ok(true),
+            "false" => Ok(false),
+            _ => Err(Diagnostic {
+                code: "E012",
+                message: format!("expected `true` or `false` for {ctx}, found `{s}`"),
+                hint: None,
+                span,
+            }),
+        }
+    }
+
     fn expect_str(&mut self, ctx: &str) -> Result<(String, Span), Diagnostic> {
         let t = self.bump();
         match t.kind {
@@ -394,6 +317,15 @@ impl Parser {
         }
     }
 
+    fn unknown_field(&self, scope: &str, field: &str, allowed: &str, span: Span) -> Diagnostic {
+        Diagnostic {
+            code: "E022",
+            message: format!("unknown field `{field}` inside {scope} (fail-closed parser rejects typos)"),
+            hint: Some(format!("allowed fields: {allowed}")),
+            span,
+        }
+    }
+
     fn parse_str_list(&mut self) -> Result<Vec<String>, Diagnostic> {
         self.expect_tok(TokKind::LBracket, "`[`")?;
         let mut items = Vec::new();
@@ -418,23 +350,17 @@ impl Parser {
         Ok(items)
     }
 
-    /// Captures a balanced `{ ... }` block as clean readable text (for `check { ... }` and `undo { ... }`).
-    fn parse_raw_brace_block(&mut self) -> Result<String, Diagnostic> {
-        self.expect_tok(TokKind::LBrace, "`{`")?;
+    fn parse_raw_brace_block(&mut self) -> Result<(String, Span), Diagnostic> {
+        let open_span = self.expect_tok(TokKind::LBrace, "`{`")?;
         let mut depth = 1usize;
         let mut parts = Vec::new();
         while depth > 0 && self.peek().kind != TokKind::Eof {
             let t = self.bump();
             match t.kind {
-                TokKind::LBrace => {
-                    depth += 1;
-                    parts.push("{".into());
-                }
+                TokKind::LBrace => { depth += 1; parts.push("{".into()); }
                 TokKind::RBrace => {
                     depth -= 1;
-                    if depth > 0 {
-                        parts.push("}".into());
-                    }
+                    if depth > 0 { parts.push("}".into()); }
                 }
                 TokKind::Ident(s) | TokKind::Num(s) => parts.push(s),
                 TokKind::Str(s) => parts.push(format!("\"{s}\"")),
@@ -450,12 +376,51 @@ impl Parser {
                 TokKind::Dot => parts.push(".".into()),
                 TokKind::Eq => parts.push("=".into()),
                 TokKind::Pipe => parts.push("|".into()),
+                TokKind::Amp => parts.push("&".into()),
                 TokKind::Arrow => parts.push("=>".into()),
                 TokKind::ThinArrow => parts.push("->".into()),
                 TokKind::Eof => break,
             }
         }
-        Ok(parts.join(" "))
+        Ok((parts.join(" "), open_span))
+    }
+
+    /// Parses a structured `undo { service.op(args...) }` block (rejects empty `undo {}`!).
+    fn parse_undo_block(&mut self) -> Result<UndoCall, Diagnostic> {
+        let span = self.expect_tok(TokKind::LBrace, "`{`")?;
+        if self.peek().kind == TokKind::RBrace {
+            return Err(Diagnostic {
+                code: "E602",
+                message: "empty `undo {}` block is forbidden".into(),
+                hint: Some("provide a concrete inverse call like `undo { dotwork.delete_preview(draft) }`".into()),
+                span,
+            });
+        }
+        let (service, _) = self.expect_ident("undo service name")?;
+        self.expect_tok(TokKind::Dot, "`.` between undo service and operation")?;
+        let (op, _) = self.expect_ident("undo operation name")?;
+        let mut arg_refs = Vec::new();
+        self.expect_tok(TokKind::LParen, "`(`")?;
+        while self.peek().kind != TokKind::RParen && self.peek().kind != TokKind::Eof {
+            let t = self.bump();
+            if let TokKind::Ident(arg) = t.kind {
+                if self.peek().kind == TokKind::Colon {
+                    self.bump();
+                    let v = self.bump();
+                    if let TokKind::Ident(vref) = v.kind {
+                        arg_refs.push(vref);
+                    }
+                } else {
+                    arg_refs.push(arg);
+                }
+            }
+            if self.peek().kind == TokKind::Comma {
+                self.bump();
+            }
+        }
+        self.expect_tok(TokKind::RParen, "`)`")?;
+        self.expect_tok(TokKind::RBrace, "`}` closing undo block")?;
+        Ok(UndoCall { service, op, arg_refs, span })
     }
 
     fn parse_proof_type(&mut self) -> Result<ProofType, Diagnostic> {
@@ -491,17 +456,35 @@ impl Parser {
                 let mut inner = self.parse_proof_type()?;
                 self.expect_tok(TokKind::Comma, "`,` before signer actor")?;
                 let mut signers = BTreeSet::new();
+                let mut is_union = false;
+                let mut is_conj = false;
                 loop {
                     let (actor, _) = self.expect_ident("signer actor")?;
                     signers.insert(actor);
                     if self.peek().kind == TokKind::Pipe {
                         self.bump();
+                        is_union = true;
+                    } else if self.peek().kind == TokKind::Amp {
+                        self.bump();
+                        is_conj = true;
                     } else {
                         break;
                     }
                 }
                 self.expect_tok(TokKind::RAngle, "`>`")?;
-                inner.signed_by.extend(signers);
+                if is_union && is_conj {
+                    return Err(Diagnostic {
+                        code: "E016",
+                        message: "cannot mix `|` and `&` in one `Signed<...>` signer expression".into(),
+                        hint: Some("use either `Signed<T, a | b>` (OR) or `Signed<T, a & b>` (AND)".into()),
+                        span,
+                    });
+                }
+                inner.signers = if is_union {
+                    SignerProof::OneOf(signers)
+                } else {
+                    SignerProof::AllOf(signers)
+                };
                 inner.is_draft = false;
                 inner.integ = Integrity::Verified;
                 Ok(inner)
@@ -540,11 +523,69 @@ impl Parser {
         }
     }
 
+    fn parse_params(&mut self) -> Result<Vec<Param>, Diagnostic> {
+        let mut params = Vec::new();
+        self.expect_tok(TokKind::LParen, "`(`")?;
+        while self.peek().kind != TokKind::RParen && self.peek().kind != TokKind::Eof {
+            let (pname, _) = self.expect_ident("param name")?;
+            self.expect_tok(TokKind::Colon, "`:`")?;
+            let ty = self.parse_proof_type()?;
+            params.push(Param { name: pname, ty });
+            if self.peek().kind == TokKind::Comma {
+                self.bump();
+            }
+        }
+        self.expect_tok(TokKind::RParen, "`)`")?;
+        Ok(params)
+    }
+
+    fn parse_op_spec(&mut self) -> Result<OpSpec, Diagnostic> {
+        let span = self.bump().span; // `op`
+        let (name, _) = self.expect_ident("op name")?;
+        let params = self.parse_params()?;
+        let mut mutates = false;
+        let mut is_sanitizer = false;
+        let mut cost_cents = 0u64;
+        let mut undo_op = None;
+        if self.peek().kind == TokKind::LBrace {
+            self.bump();
+            while self.peek().kind != TokKind::RBrace && self.peek().kind != TokKind::Eof {
+                let (k, kspan) = self.expect_ident("op field")?;
+                self.expect_tok(TokKind::Colon, "`:`")?;
+                match k.as_str() {
+                    "mutates" => mutates = self.expect_bool("mutates")?,
+                    "sanitizer" => is_sanitizer = self.expect_bool("sanitizer")?,
+                    "cost" => {
+                        let t = self.bump();
+                        match t.kind {
+                            TokKind::Dollar(d) => cost_cents = parse_dollars_to_cents(&d, t.span)?,
+                            _ => return Err(Diagnostic { code: "E004", message: "expected `$amount` for op `cost`".into(), hint: None, span: t.span }),
+                        }
+                    }
+                    "undo_op" => undo_op = Some(self.expect_ident("undo_op name")?.0),
+                    other => return Err(self.unknown_field("op", other, "mutates, sanitizer, cost, undo_op", kspan)),
+                }
+                if self.peek().kind == TokKind::Comma {
+                    self.bump();
+                }
+            }
+            self.expect_tok(TokKind::RBrace, "`}`")?;
+        }
+        Ok(OpSpec { name, params, mutates, is_sanitizer, cost_cents, undo_op, span })
+    }
+
     fn parse_program(&mut self) -> Result<Program, Diagnostic> {
+        let mut role = FileRole::Combined;
         let mut rail_version = 1u32;
-        if self.eat_ident("rail") {
-            let t = self.bump();
-            if let TokKind::Num(n) = t.kind {
+        if self.eat_ident("catalog") {
+            role = FileRole::Catalog;
+            if let TokKind::Num(n) = self.peek().kind.clone() {
+                self.bump();
+                rail_version = n.parse().unwrap_or(1);
+            }
+        } else if self.eat_ident("rail") {
+            if let TokKind::Num(n) = self.peek().kind.clone() {
+                self.bump();
                 rail_version = n.parse().unwrap_or(1);
             }
         }
@@ -575,12 +616,7 @@ impl Parser {
             }
         }
 
-        Ok(Program {
-            rail_version,
-            imports,
-            seals,
-            tracks,
-        })
+        Ok(Program { role, rail_version, imports, seals, tracks })
     }
 
     fn parse_seal(&mut self) -> Result<SealDecl, Diagnostic> {
@@ -600,33 +636,25 @@ impl Parser {
                 if self.peek().kind == TokKind::LBrace {
                     self.bump();
                     while self.peek().kind != TokKind::RBrace && self.peek().kind != TokKind::Eof {
-                        let (k, _) = self.expect_ident("human field")?;
+                        let (k, kspan) = self.expect_ident("human field")?;
                         self.expect_tok(TokKind::Colon, "`:`")?;
                         match k.as_str() {
                             "channels" => channels = self.parse_str_list()?,
                             "quiet" => quiet_hours = Some(self.expect_str("quiet hours")?.0),
                             "max_interrupts" => {
                                 let t = self.bump();
-                                if let TokKind::Num(n) = t.kind {
-                                    max_interrupts_per_day = n.parse().ok();
+                                match t.kind {
+                                    TokKind::Num(n) => max_interrupts_per_day = n.parse().ok(),
+                                    _ => return Err(Diagnostic { code: "E012", message: "expected integer for `max_interrupts`".into(), hint: None, span: t.span }),
                                 }
                             }
-                            _ => {
-                                let _ = self.bump();
-                            }
+                            other => return Err(self.unknown_field("human seal", other, "channels, quiet, max_interrupts", kspan)),
                         }
-                        if self.peek().kind == TokKind::Comma {
-                            self.bump();
-                        }
+                        if self.peek().kind == TokKind::Comma { self.bump(); }
                     }
                     self.expect_tok(TokKind::RBrace, "`}`")?;
                 }
-                SealKind::Human {
-                    person_id,
-                    channels,
-                    quiet_hours,
-                    max_interrupts_per_day,
-                }
+                SealKind::Human { person_id, channels, quiet_hours, max_interrupts_per_day }
             }
             "pool" => {
                 self.expect_tok(TokKind::LParen, "`(`")?;
@@ -640,47 +668,33 @@ impl Parser {
                 if self.peek().kind == TokKind::LBrace {
                     self.bump();
                     while self.peek().kind != TokKind::RBrace && self.peek().kind != TokKind::Eof {
-                        let (k, _) = self.expect_ident("pool field")?;
+                        let (k, kspan) = self.expect_ident("pool field")?;
                         self.expect_tok(TokKind::Colon, "`:`")?;
                         match k.as_str() {
                             "roles" => roles = self.parse_str_list()?,
                             "channels" => channels = self.parse_str_list()?,
                             "sla" => {
                                 let t = self.bump();
-                                if let TokKind::Num(n) = t.kind {
-                                    sla_mins = parse_duration_mins(&n, t.span)?;
-                                }
+                                if let TokKind::Num(n) = t.kind { sla_mins = parse_duration_mins(&n, t.span)?; }
+                                else { return Err(Diagnostic { code: "E005", message: "expected duration for `sla`".into(), hint: None, span: t.span }); }
                             }
                             "golden_rate" => {
                                 let t = self.bump();
-                                if let TokKind::Num(n) = t.kind {
-                                    golden_rate_pct = n.trim_end_matches('%').parse().unwrap_or(5);
-                                }
+                                if let TokKind::Num(n) = t.kind { golden_rate_pct = n.trim_end_matches('%').parse().unwrap_or(5); }
+                                else { return Err(Diagnostic { code: "E012", message: "expected percentage for `golden_rate`".into(), hint: None, span: t.span }); }
                             }
                             "quorum" => {
                                 let t = self.bump();
-                                if let TokKind::Num(n) = t.kind {
-                                    default_quorum = n.parse().unwrap_or(1);
-                                }
+                                if let TokKind::Num(n) = t.kind { default_quorum = n.parse().unwrap_or(1); }
+                                else { return Err(Diagnostic { code: "E012", message: "expected integer for `quorum`".into(), hint: None, span: t.span }); }
                             }
-                            _ => {
-                                let _ = self.bump();
-                            }
+                            other => return Err(self.unknown_field("pool seal", other, "roles, channels, sla, golden_rate, quorum", kspan)),
                         }
-                        if self.peek().kind == TokKind::Comma {
-                            self.bump();
-                        }
+                        if self.peek().kind == TokKind::Comma { self.bump(); }
                     }
                     self.expect_tok(TokKind::RBrace, "`}`")?;
                 }
-                SealKind::Pool {
-                    pool_id,
-                    roles,
-                    sla_mins,
-                    golden_rate_pct,
-                    default_quorum,
-                    channels,
-                }
+                SealKind::Pool { pool_id, roles, sla_mins, golden_rate_pct, default_quorum, channels }
             }
             "model" => {
                 self.expect_tok(TokKind::LParen, "`(`")?;
@@ -691,39 +705,27 @@ impl Parser {
                 if self.peek().kind == TokKind::LBrace {
                     self.bump();
                     while self.peek().kind != TokKind::RBrace && self.peek().kind != TokKind::Eof {
-                        let (k, _) = self.expect_ident("model field")?;
+                        let (k, kspan) = self.expect_ident("model field")?;
                         self.expect_tok(TokKind::Colon, "`:`")?;
                         match k.as_str() {
                             "accepts" => {
                                 let (c, c_span) = self.expect_ident("confidentiality")?;
                                 accepts_max_conf = Confidentiality::parse(&c).ok_or(Diagnostic {
-                                    code: "E014",
-                                    message: format!("unknown confidentiality `{c}`"),
-                                    hint: None,
-                                    span: c_span,
+                                    code: "E014", message: format!("unknown confidentiality `{c}`"), hint: None, span: c_span,
                                 })?;
                             }
                             "budget" => {
                                 let t = self.bump();
-                                if let TokKind::Dollar(d) = t.kind {
-                                    budget_cents = Some(parse_dollars_to_cents(&d, t.span)?);
-                                }
+                                if let TokKind::Dollar(d) = t.kind { budget_cents = Some(parse_dollars_to_cents(&d, t.span)?); }
+                                else { return Err(Diagnostic { code: "E004", message: "expected `$amount` for model `budget`".into(), hint: None, span: t.span }); }
                             }
-                            _ => {
-                                let _ = self.bump();
-                            }
+                            other => return Err(self.unknown_field("model seal", other, "accepts, budget", kspan)),
                         }
-                        if self.peek().kind == TokKind::Comma {
-                            self.bump();
-                        }
+                        if self.peek().kind == TokKind::Comma { self.bump(); }
                     }
                     self.expect_tok(TokKind::RBrace, "`}`")?;
                 }
-                SealKind::Model {
-                    model_id,
-                    accepts_max_conf,
-                    budget_cents,
-                }
+                SealKind::Model { model_id, accepts_max_conf, budget_cents }
             }
             "critic" => {
                 self.expect_tok(TokKind::LParen, "`(`")?;
@@ -733,28 +735,24 @@ impl Parser {
                 if self.peek().kind == TokKind::LBrace {
                     self.bump();
                     while self.peek().kind != TokKind::RBrace && self.peek().kind != TokKind::Eof {
-                        let (k, _) = self.expect_ident("critic field")?;
+                        let (k, kspan) = self.expect_ident("critic field")?;
                         self.expect_tok(TokKind::Colon, "`:`")?;
-                        if k == "min_score" {
-                            let t = self.bump();
-                            if let TokKind::Num(n) = t.kind {
-                                if let Ok(f) = n.parse::<f64>() {
-                                    min_score_bps = (f * 10_000.0).round() as u32;
+                        match k.as_str() {
+                            "min_score" => {
+                                let t = self.bump();
+                                if let TokKind::Num(n) = t.kind {
+                                    if let Ok(f) = n.parse::<f64>() { min_score_bps = (f * 10_000.0).round() as u32; }
+                                } else {
+                                    return Err(Diagnostic { code: "E012", message: "expected number for `min_score`".into(), hint: None, span: t.span });
                                 }
                             }
-                        } else {
-                            let _ = self.bump();
+                            other => return Err(self.unknown_field("critic seal", other, "min_score", kspan)),
                         }
-                        if self.peek().kind == TokKind::Comma {
-                            self.bump();
-                        }
+                        if self.peek().kind == TokKind::Comma { self.bump(); }
                     }
                     self.expect_tok(TokKind::RBrace, "`}`")?;
                 }
-                SealKind::Critic {
-                    critic_id,
-                    min_score_bps,
-                }
+                SealKind::Critic { critic_id, min_score_bps }
             }
             "service" => {
                 self.expect_tok(TokKind::LParen, "`(`")?;
@@ -763,49 +761,38 @@ impl Parser {
                 let mut requires_signed_by = BTreeSet::new();
                 let mut accepts_max_conf = Confidentiality::Workspace;
                 let mut requires_min_integ = Integrity::Generated;
+                let mut ops = BTreeMap::new();
                 if self.peek().kind == TokKind::LBrace {
                     self.bump();
                     while self.peek().kind != TokKind::RBrace && self.peek().kind != TokKind::Eof {
-                        let (k, _) = self.expect_ident("service field")?;
-                        self.expect_tok(TokKind::Colon, "`:`")?;
-                        match k.as_str() {
-                            "requires_signed_by" => {
-                                requires_signed_by = self.parse_str_list()?.into_iter().collect();
-                            }
-                            "accepts" => {
-                                let (c, c_span) = self.expect_ident("confidentiality")?;
-                                accepts_max_conf = Confidentiality::parse(&c).ok_or(Diagnostic {
-                                    code: "E014",
-                                    message: format!("unknown confidentiality `{c}`"),
-                                    hint: None,
-                                    span: c_span,
-                                })?;
-                            }
-                            "min_integrity" => {
-                                let (ig, ig_span) = self.expect_ident("integrity")?;
-                                requires_min_integ = Integrity::parse(&ig).ok_or(Diagnostic {
-                                    code: "E015",
-                                    message: format!("unknown integrity `{ig}`"),
-                                    hint: None,
-                                    span: ig_span,
-                                })?;
-                            }
-                            _ => {
-                                let _ = self.bump();
+                        if self.is_ident("op") {
+                            let op = self.parse_op_spec()?;
+                            ops.insert(op.name.clone(), op);
+                        } else {
+                            let (k, kspan) = self.expect_ident("service field")?;
+                            self.expect_tok(TokKind::Colon, "`:`")?;
+                            match k.as_str() {
+                                "requires_signed_by" => requires_signed_by = self.parse_str_list()?.into_iter().collect(),
+                                "accepts" => {
+                                    let (c, c_span) = self.expect_ident("confidentiality")?;
+                                    accepts_max_conf = Confidentiality::parse(&c).ok_or(Diagnostic {
+                                        code: "E014", message: format!("unknown confidentiality `{c}`"), hint: None, span: c_span,
+                                    })?;
+                                }
+                                "min_integrity" => {
+                                    let (ig, ig_span) = self.expect_ident("integrity")?;
+                                    requires_min_integ = Integrity::parse(&ig).ok_or(Diagnostic {
+                                        code: "E015", message: format!("unknown integrity `{ig}`"), hint: None, span: ig_span,
+                                    })?;
+                                }
+                                other => return Err(self.unknown_field("service seal", other, "requires_signed_by, accepts, min_integrity, op ...", kspan)),
                             }
                         }
-                        if self.peek().kind == TokKind::Comma {
-                            self.bump();
-                        }
+                        if self.peek().kind == TokKind::Comma { self.bump(); }
                     }
                     self.expect_tok(TokKind::RBrace, "`}`")?;
                 }
-                SealKind::Service {
-                    service_id,
-                    requires_signed_by,
-                    accepts_max_conf,
-                    requires_min_integ,
-                }
+                SealKind::Service { service_id, requires_signed_by, accepts_max_conf, requires_min_integ, ops }
             }
             "secret" => {
                 self.expect_tok(TokKind::LParen, "`(`")?;
@@ -816,26 +803,18 @@ impl Parser {
                 if self.peek().kind == TokKind::LBrace {
                     self.bump();
                     while self.peek().kind != TokKind::RBrace && self.peek().kind != TokKind::Eof {
-                        let (k, _) = self.expect_ident("secret field")?;
+                        let (k, kspan) = self.expect_ident("secret field")?;
                         self.expect_tok(TokKind::Colon, "`:`")?;
                         match k.as_str() {
                             "hosts" => pinned_hosts = self.parse_str_list()?.into_iter().collect(),
                             "repos" => pinned_repos = self.parse_str_list()?.into_iter().collect(),
-                            _ => {
-                                let _ = self.bump();
-                            }
+                            other => return Err(self.unknown_field("secret seal", other, "hosts, repos", kspan)),
                         }
-                        if self.peek().kind == TokKind::Comma {
-                            self.bump();
-                        }
+                        if self.peek().kind == TokKind::Comma { self.bump(); }
                     }
                     self.expect_tok(TokKind::RBrace, "`}`")?;
                 }
-                SealKind::SecretBridge {
-                    keychain_item,
-                    pinned_hosts,
-                    pinned_repos,
-                }
+                SealKind::SecretBridge { keychain_item, pinned_hosts, pinned_repos }
             }
             "os_fence" => {
                 let mut tier = "macos_seatbelt".to_string();
@@ -849,54 +828,35 @@ impl Parser {
 
                 self.expect_tok(TokKind::LBrace, "`{`")?;
                 while self.peek().kind != TokKind::RBrace && self.peek().kind != TokKind::Eof {
-                    let (k, _) = self.expect_ident("os_fence field")?;
+                    let (k, kspan) = self.expect_ident("os_fence field")?;
                     self.expect_tok(TokKind::Colon, "`:`")?;
                     match k.as_str() {
                         "tier" => {
                             let t = self.bump();
                             match t.kind {
                                 TokKind::Ident(s) | TokKind::Str(s) => tier = s,
-                                _ => {}
+                                _ => return Err(Diagnostic { code: "E012", message: "expected identifier/string for `tier`".into(), hint: None, span: t.span }),
                             }
                         }
-                        "fail_closed" => {
-                            let (b, _) = self.expect_ident("bool")?;
-                            fail_closed = b == "true";
-                        }
+                        "fail_closed" => fail_closed = self.expect_bool("fail_closed")?,
                         "rw" => rw_paths = self.parse_str_list()?.into_iter().collect(),
                         "hide" => hide_globs = self.parse_str_list()?.into_iter().collect(),
                         "forbid" => forbid_paths = self.parse_str_list()?.into_iter().collect(),
                         "allow_net" => allow_domains = self.parse_str_list()?.into_iter().collect(),
-                        "on_other_net" => {
-                            let (s, _) = self.expect_ident("on_other_net policy")?;
-                            on_other_domain = s;
-                        }
+                        "on_other_net" => on_other_domain = self.expect_ident("on_other_net")?.0,
                         "deny_desktop" => deny_desktop = self.parse_str_list()?.into_iter().collect(),
-                        _ => {
-                            let _ = self.bump();
-                        }
+                        other => return Err(self.unknown_field("os_fence", other, "tier, fail_closed, rw, hide, forbid, allow_net, on_other_net, deny_desktop", kspan)),
                     }
-                    if self.peek().kind == TokKind::Comma {
-                        self.bump();
-                    }
+                    if self.peek().kind == TokKind::Comma { self.bump(); }
                 }
                 self.expect_tok(TokKind::RBrace, "`}`")?;
-                SealKind::OsFence {
-                    tier,
-                    fail_closed,
-                    rw_paths,
-                    hide_globs,
-                    forbid_paths,
-                    allow_domains,
-                    on_other_domain,
-                    deny_desktop,
-                }
+                SealKind::OsFence { tier, fail_closed, rw_paths, hide_globs, forbid_paths, allow_domains, on_other_domain, deny_desktop }
             }
             other => {
                 return Err(Diagnostic {
                     code: "E018",
                     message: format!("unknown seal kind `{other}`"),
-                    hint: Some("use one of: human, model, critic, service, secret, os_fence".into()),
+                    hint: Some("use one of: human, pool, model, critic, service, secret, os_fence".into()),
                     span: kind_span,
                 });
             }
@@ -908,20 +868,11 @@ impl Parser {
     fn parse_track(&mut self) -> Result<TrackDecl, Diagnostic> {
         let span = self.bump().span; // `track`
         let (name, _) = self.expect_ident("track name")?;
-        let mut params = Vec::new();
-        if self.peek().kind == TokKind::LParen {
-            self.bump();
-            while self.peek().kind != TokKind::RParen && self.peek().kind != TokKind::Eof {
-                let (pname, _) = self.expect_ident("param name")?;
-                self.expect_tok(TokKind::Colon, "`:`")?;
-                let ty = self.parse_proof_type()?;
-                params.push(Param { name: pname, ty });
-                if self.peek().kind == TokKind::Comma {
-                    self.bump();
-                }
-            }
-            self.expect_tok(TokKind::RParen, "`)`")?;
-        }
+        let params = if self.peek().kind == TokKind::LParen {
+            self.parse_params()?
+        } else {
+            Vec::new()
+        };
 
         let mut version = 1u32;
         let mut budget_cents = 100u64;
@@ -932,36 +883,26 @@ impl Parser {
             let (k, kspan) = self.expect_ident("track header attribute")?;
             match k.as_str() {
                 "version" => {
-                    if let TokKind::Num(n) = self.bump().kind {
-                        version = n.parse().unwrap_or(1);
-                    }
+                    let t = self.bump();
+                    if let TokKind::Num(n) = t.kind { version = n.parse().unwrap_or(1); }
+                    else { return Err(Diagnostic { code: "E012", message: "expected integer for `version`".into(), hint: None, span: t.span }); }
                 }
                 "budget" => {
                     let t = self.bump();
-                    if let TokKind::Dollar(d) = t.kind {
-                        budget_cents = parse_dollars_to_cents(&d, t.span)?;
-                    }
+                    if let TokKind::Dollar(d) = t.kind { budget_cents = parse_dollars_to_cents(&d, t.span)?; }
+                    else { return Err(Diagnostic { code: "E004", message: "expected `$amount` for `budget`".into(), hint: None, span: t.span }); }
                 }
                 "ttl" => {
                     let t = self.bump();
-                    if let TokKind::Num(n) = t.kind {
-                        ttl_hours = parse_duration_hours(&n, t.span)?;
-                    }
+                    if let TokKind::Num(n) = t.kind { ttl_hours = parse_duration_hours(&n, t.span)?; }
+                    else { return Err(Diagnostic { code: "E005", message: "expected duration for `ttl`".into(), hint: None, span: t.span }); }
                 }
                 "rounds" => {
                     let t = self.bump();
-                    if let TokKind::Num(n) = t.kind {
-                        max_rounds = n.parse().unwrap_or(3);
-                    }
+                    if let TokKind::Num(n) = t.kind { max_rounds = n.parse().unwrap_or(3); }
+                    else { return Err(Diagnostic { code: "E012", message: "expected integer for `rounds`".into(), hint: None, span: t.span }); }
                 }
-                other => {
-                    return Err(Diagnostic {
-                        code: "E019",
-                        message: format!("unknown track attribute `{other}`"),
-                        hint: Some("use: version, budget, ttl, rounds".into()),
-                        span: kspan,
-                    });
-                }
+                other => return Err(self.unknown_field("track header", other, "version, budget, ttl, rounds", kspan)),
             }
         }
 
@@ -984,16 +925,7 @@ impl Parser {
         }
         self.expect_tok(TokKind::RBrace, "`}`")?;
 
-        Ok(TrackDecl {
-            name,
-            version,
-            budget_cents,
-            ttl_hours,
-            max_rounds,
-            params,
-            nodes,
-            span,
-        })
+        Ok(TrackDecl { name, version, budget_cents, ttl_hours, max_rounds, params, nodes, span })
     }
 
     fn parse_step(&mut self) -> Result<StepNode, Diagnostic> {
@@ -1014,13 +946,13 @@ impl Parser {
         let mut checks = Vec::new();
         let mut undo = None;
         let mut on_check_fail_loop = None;
-        let mut mutates_external = false;
-        let mut is_sanitizer = false;
+        let mut explicit_mutates = None;
+        let mut explicit_sanitizer = None;
+        let mut explicit_cost_cents = None;
         let mut requires_signed_by = BTreeSet::new();
-        let mut cost_cents = 0u64;
 
         while self.peek().kind != TokKind::RBrace && self.peek().kind != TokKind::Eof {
-            let (k, _) = self.expect_ident("step clause")?;
+            let (k, kspan) = self.expect_ident("step clause")?;
             match k.as_str() {
                 "do" => {
                     self.expect_tok(TokKind::Colon, "`:`")?;
@@ -1028,29 +960,22 @@ impl Parser {
                     service = svc;
                     if self.peek().kind == TokKind::Dot {
                         self.bump();
-                        let (op_name, _) = self.expect_ident("operation name")?;
-                        op = op_name;
+                        op = self.expect_ident("operation name")?.0;
                     }
                     if self.peek().kind == TokKind::LParen {
                         self.bump();
-                        while self.peek().kind != TokKind::RParen && self.peek().kind != TokKind::Eof
-                        {
+                        while self.peek().kind != TokKind::RParen && self.peek().kind != TokKind::Eof {
                             let t = self.bump();
                             if let TokKind::Ident(arg) = t.kind {
-                                // Handle `key: value` or bare `var`
                                 if self.peek().kind == TokKind::Colon {
                                     self.bump();
                                     let v = self.bump();
-                                    if let TokKind::Ident(vref) = v.kind {
-                                        arg_refs.push(vref);
-                                    }
+                                    if let TokKind::Ident(vref) = v.kind { arg_refs.push(vref); }
                                 } else {
                                     arg_refs.push(arg);
                                 }
                             }
-                            if self.peek().kind == TokKind::Comma {
-                                self.bump();
-                            }
+                            if self.peek().kind == TokKind::Comma { self.bump(); }
                         }
                         self.expect_tok(TokKind::RParen, "`)`")?;
                     }
@@ -1067,44 +992,53 @@ impl Parser {
                     self.expect_tok(TokKind::Colon, "`:`")?;
                     let t = self.bump();
                     if let TokKind::Dollar(d) = t.kind {
-                        cost_cents = parse_dollars_to_cents(&d, t.span)?;
+                        explicit_cost_cents = Some(parse_dollars_to_cents(&d, t.span)?);
+                    } else {
+                        return Err(Diagnostic { code: "E004", message: "expected `$amount` for `cost`".into(), hint: None, span: t.span });
                     }
                 }
                 "mutates" => {
                     self.expect_tok(TokKind::Colon, "`:`")?;
-                    let (b, _) = self.expect_ident("bool")?;
-                    mutates_external = b == "true";
+                    explicit_mutates = Some(self.expect_bool("mutates")?);
                 }
                 "sanitizer" => {
                     self.expect_tok(TokKind::Colon, "`:`")?;
-                    let (b, _) = self.expect_ident("bool")?;
-                    is_sanitizer = b == "true";
+                    explicit_sanitizer = Some(self.expect_bool("sanitizer")?);
                 }
                 "requires_signed_by" => {
                     self.expect_tok(TokKind::Colon, "`:`")?;
                     requires_signed_by = self.parse_str_list()?.into_iter().collect();
                 }
                 "check" => {
-                    checks.push(self.parse_raw_brace_block()?);
+                    let (body, cspan) = self.parse_raw_brace_block()?;
+                    if body.trim().is_empty() {
+                        return Err(Diagnostic {
+                            code: "E603",
+                            message: "empty `check {}` block is forbidden".into(),
+                            hint: Some("provide a concrete check predicate".into()),
+                            span: cspan,
+                        });
+                    }
+                    checks.push(body);
                 }
                 "undo" => {
-                    undo = Some(self.parse_raw_brace_block()?);
+                    undo = Some(self.parse_undo_block()?);
                 }
                 "on_check_fail" => {
                     self.expect_tok(TokKind::Arrow, "`=>`")?;
                     let _ = self.eat_ident("loop");
                     on_check_fail_loop = Some(self.expect_ident("loop target step")?.0);
                 }
-                _ => {
-                    if self.peek().kind == TokKind::Colon {
-                        self.bump();
-                    }
-                    let _ = self.bump();
+                other => {
+                    return Err(self.unknown_field(
+                        "step",
+                        other,
+                        "do, using, auth, cost, mutates, sanitizer, requires_signed_by, check, undo, on_check_fail",
+                        kspan,
+                    ));
                 }
             }
-            if self.peek().kind == TokKind::Comma {
-                self.bump();
-            }
+            if self.peek().kind == TokKind::Comma { self.bump(); }
         }
         self.expect_tok(TokKind::RBrace, "`}`")?;
 
@@ -1119,10 +1053,13 @@ impl Parser {
             checks,
             undo,
             on_check_fail_loop,
-            mutates_external,
-            is_sanitizer,
+            explicit_mutates,
+            explicit_sanitizer,
+            explicit_cost_cents,
+            mutates_external: explicit_mutates.unwrap_or(false),
+            is_sanitizer: explicit_sanitizer.unwrap_or(false),
             requires_signed_by,
-            cost_cents,
+            cost_cents: explicit_cost_cents.unwrap_or(0),
             span,
         })
     }
@@ -1148,7 +1085,7 @@ impl Parser {
         let mut outcomes = Vec::new();
 
         while self.peek().kind != TokKind::RBrace && self.peek().kind != TokKind::Eof {
-            let (k, _) = self.expect_ident("switch clause")?;
+            let (k, kspan) = self.expect_ident("switch clause")?;
             match k.as_str() {
                 "actor" | "actors" => {
                     self.expect_tok(TokKind::Colon, "`:`")?;
@@ -1158,16 +1095,15 @@ impl Parser {
                         actors.push(self.expect_ident("actor name")?.0);
                     }
                 }
-                "on" => {
-                    self.expect_tok(TokKind::Colon, "`:`")?;
-                    target_var = self.expect_ident("target variable")?.0;
-                }
                 "quorum" => {
                     self.expect_tok(TokKind::Colon, "`:`")?;
                     let t = self.bump();
-                    if let TokKind::Num(n) = t.kind {
-                        quorum = n.parse().unwrap_or(1);
-                    }
+                    if let TokKind::Num(n) = t.kind { quorum = n.parse().unwrap_or(1); }
+                    else { return Err(Diagnostic { code: "E012", message: "expected integer for `quorum`".into(), hint: None, span: t.span }); }
+                }
+                "on" => {
+                    self.expect_tok(TokKind::Colon, "`:`")?;
+                    target_var = self.expect_ident("target variable")?.0;
                 }
                 "surface" => {
                     self.expect_tok(TokKind::Colon, "`:`")?;
@@ -1184,9 +1120,8 @@ impl Parser {
                 "default_pass_after" => {
                     self.expect_tok(TokKind::Colon, "`:`")?;
                     let t = self.bump();
-                    if let TokKind::Num(n) = t.kind {
-                        default_pass_after_mins = Some(parse_duration_mins(&n, t.span)?);
-                    }
+                    if let TokKind::Num(n) = t.kind { default_pass_after_mins = Some(parse_duration_mins(&n, t.span)?); }
+                    else { return Err(Diagnostic { code: "E005", message: "expected duration for `default_pass_after`".into(), hint: None, span: t.span }); }
                 }
                 "graduate" => {
                     self.expect_tok(TokKind::LBrace, "`{`")?;
@@ -1195,7 +1130,7 @@ impl Parser {
                     let mut veto_mins = 30;
                     let mut demote_on_veto_streak = 2;
                     while self.peek().kind != TokKind::RBrace && self.peek().kind != TokKind::Eof {
-                        let (gk, _) = self.expect_ident("graduate field")?;
+                        let (gk, gkspan) = self.expect_ident("graduate field")?;
                         self.expect_tok(TokKind::Colon, "`:`")?;
                         let t = self.bump();
                         if let TokKind::Num(n) = t.kind {
@@ -1204,23 +1139,16 @@ impl Parser {
                                 "match_pct" => min_match_pct = clean.parse().unwrap_or(96),
                                 "window" => window_runs = clean.parse().unwrap_or(40),
                                 "veto_after" => veto_mins = parse_duration_mins(&n, t.span)?,
-                                "demote_streak" => {
-                                    demote_on_veto_streak = clean.parse().unwrap_or(2)
-                                }
-                                _ => {}
+                                "demote_streak" => demote_on_veto_streak = clean.parse().unwrap_or(2),
+                                other => return Err(self.unknown_field("graduate", other, "match_pct, window, veto_after, demote_streak", gkspan)),
                             }
+                        } else {
+                            return Err(Diagnostic { code: "E012", message: format!("expected numeric value for `{gk}`"), hint: None, span: t.span });
                         }
-                        if self.peek().kind == TokKind::Comma {
-                            self.bump();
-                        }
+                        if self.peek().kind == TokKind::Comma { self.bump(); }
                     }
                     self.expect_tok(TokKind::RBrace, "`}`")?;
-                    graduate = Some(GraduateRule {
-                        min_match_pct,
-                        window_runs,
-                        veto_mins,
-                        demote_on_veto_streak,
-                    });
+                    graduate = Some(GraduateRule { min_match_pct, window_runs, veto_mins, demote_on_veto_streak });
                 }
                 "when" => {
                     let (trigger, _) = self.expect_ident("outcome trigger")?;
@@ -1231,43 +1159,30 @@ impl Parser {
                         "unwind" => ParkAction::Unwind,
                         "loop" => ParkAction::Loop(self.expect_ident("loop step")?.0),
                         "escalate" => ParkAction::Escalate(self.expect_ident("escalate actor")?.0),
-                        other => {
-                            return Err(Diagnostic {
-                                code: "E021",
-                                message: format!("unknown switch action `{other}`"),
-                                hint: Some("use: pass, unwind, loop <step>, escalate <actor>".into()),
-                                span: act_span,
-                            });
-                        }
+                        other => return Err(Diagnostic {
+                            code: "E021",
+                            message: format!("unknown switch action `{other}`"),
+                            hint: Some("use: pass, unwind, loop <step>, escalate <actor>".into()),
+                            span: act_span,
+                        }),
                     };
                     outcomes.push(ParkOutcome { trigger, action });
                 }
-                _ => {
-                    if self.peek().kind == TokKind::Colon {
-                        self.bump();
-                    }
-                    let _ = self.bump();
+                other => {
+                    return Err(self.unknown_field(
+                        "switch",
+                        other,
+                        "actor, actors, quorum, on, surface, sms_text, on_stale, default_pass_after, graduate, when",
+                        kspan,
+                    ));
                 }
             }
-            if self.peek().kind == TokKind::Comma {
-                self.bump();
-            }
+            if self.peek().kind == TokKind::Comma { self.bump(); }
         }
         self.expect_tok(TokKind::RBrace, "`}`")?;
 
         Ok(ParkNode {
-            name,
-            output_type,
-            actors,
-            quorum,
-            target_var,
-            surface,
-            sms_text,
-            on_stale,
-            graduate,
-            default_pass_after_mins,
-            outcomes,
-            span,
+            name, output_type, actors, quorum, target_var, surface, sms_text, on_stale, graduate, default_pass_after_mins, outcomes, span,
         })
     }
 }

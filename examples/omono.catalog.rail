@@ -1,0 +1,56 @@
+// Host-Owned Read-Only Capability Catalog for Omono (AI tracks CANNOT modify this file!)
+catalog 1
+
+seal tim = human("tim") {
+  channels: ["sidecar:curtain", "sms:after-15m"],
+  quiet: "22:00..08:00 America/Los_Angeles",
+  max_interrupts: 3
+}
+
+seal qa_pool = pool("omono-qa") {
+  roles: ["fact-checker"],
+  sla: 20m,
+  golden_rate: 5%,
+  quorum: 1,
+  channels: ["sidecar:queue", "sms:on-sla-breach"]
+}
+
+seal generator = model("gemini-flash-lite") {
+  accepts: workspace,
+  budget: $0.35
+}
+
+seal rootsignal = service("rootsignal-nebari") {
+  accepts: public,
+  op fetch_rollup(topic: Text, place: PlaceId) {
+    mutates: false,
+    cost: $0.00
+  }
+}
+
+seal dotwork = service("dotwork-shotgun") {
+  accepts: workspace,
+  op shotgun(evidence: Evidence) {
+    mutates: true,
+    cost: $0.15,
+    undo_op: delete_preview
+  }
+  op delete_preview(board: Board) {
+    mutates: true,
+    cost: $0.00
+  }
+}
+
+seal omono = service("omono-publish") {
+  accepts: workspace,
+  min_integrity: verified,
+  op publish_broadsheet(client: ClientId, board: Signed<Board, tim>) {
+    mutates: true,
+    cost: $0.00,
+    undo_op: unpublish_broadsheet
+  }
+  op unpublish_broadsheet(client: ClientId) {
+    mutates: true,
+    cost: $0.00
+  }
+}

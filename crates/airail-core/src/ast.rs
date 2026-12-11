@@ -1,9 +1,9 @@
-//! The 3-Atom Air Rail AST & IR:
-//! 1. `ValueType` (Proof-carrying metadata: provenance, freshness basis, 2D taint, secret)
-//! 2. `Seal` (Monotonic capability partial order `<=`)
+//! The 3-Atom Air Rail AST & IR (v0.2 Hardened):
+//! 1. `ProofType` (Honest AND/OR `SignerProof`, freshness basis, 2D taint, secret)
+//! 2. `Seal` (Monotonic capability partial order `<=`, typed host `OpSpec`s)
 //! 3. `Node` (`Step` | `Park`) composed into bounded `Track`s
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -78,17 +78,68 @@ impl Integrity {
     }
 }
 
+/// Honest cryptographic signer proof distinguishing:
+/// - `None`: unsigned
+/// - `AllOf(S)`: EVERY actor in `S` has signed (conjunctive / sequential gates)
+/// - `OneOf(U)`: AT LEAST ONE actor in `U` signed, unknown statically which one (disjunctive union)
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub enum SignerProof {
+    #[default]
+    None,
+    AllOf(BTreeSet<String>),
+    OneOf(BTreeSet<String>),
+}
+
+impl SignerProof {
+    pub fn is_empty(&self) -> bool {
+        match self {
+            Self::None => true,
+            Self::AllOf(s) | Self::OneOf(s) => s.is_empty(),
+        }
+    }
+
+    /// Returns true iff this proof is GUARANTEED to satisfy a requirement accepting
+    /// any actor in `allowed_signers`.
+    /// - `AllOf(S)` satisfies iff `∃ a ∈ S : a ∈ allowed_signers`.
+    /// - `OneOf(U)` satisfies iff `U` is non-empty AND `∀ a ∈ U : a ∈ allowed_signers`
+    ///   (so `tim | virtual_tim` CANNOT satisfy a sink that ONLY trusts `tim`!).
+    pub fn satisfies_any_of(&self, allowed_signers: &BTreeSet<String>) -> bool {
+        if allowed_signers.is_empty() {
+            return true;
+        }
+        match self {
+            Self::None => false,
+            Self::AllOf(proven) => proven.iter().any(|a| allowed_signers.contains(a)),
+            Self::OneOf(possible) => {
+                !possible.is_empty() && possible.iter().all(|a| allowed_signers.contains(a))
+            }
+        }
+    }
+
+    pub fn actors(&self) -> BTreeSet<String> {
+        match self {
+            Self::None => BTreeSet::new(),
+            Self::AllOf(s) | Self::OneOf(s) => s.clone(),
+        }
+    }
+
+    pub fn display_compact(&self) -> String {
+        match self {
+            Self::None => String::new(),
+            Self::AllOf(s) => s.iter().cloned().collect::<Vec<_>>().join(" & "),
+            Self::OneOf(s) => s.iter().cloned().collect::<Vec<_>>().join(" | "),
+        }
+    }
+}
+
 /// Atom 1: Unified Proof-Carrying Value Type.
-/// Unifies `Plain`, `Draft<T>`, `Signed<T, Actor>`, `Fresh<T>`, `Tainted<T, Conf, Integ>`, `Secret<K>`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ProofType {
     pub base: String,
     pub is_draft: bool,
     pub is_fresh: bool,
     pub is_secret: bool,
-    /// Actors whose cryptographic attestation (`attest::Attestation`) is proven on this value.
-    /// Any of these actors satisfies a union requirement like `Signed<Rollup, virtual_tim | tim>`.
-    pub signed_by: BTreeSet<String>,
+    pub signers: SignerProof,
     pub conf: Confidentiality,
     pub integ: Integrity,
 }
@@ -100,7 +151,7 @@ impl ProofType {
             is_draft: false,
             is_fresh: false,
             is_secret: false,
-            signed_by: BTreeSet::new(),
+            signers: SignerProof::None,
             conf: Confidentiality::Public,
             integ: Integrity::Verified,
         }
@@ -111,9 +162,8 @@ impl ProofType {
             return format!("Secret<{}>", self.base);
         }
         let mut s = self.base.clone();
-        if !self.signed_by.is_empty() {
-            let actors: Vec<&str> = self.signed_by.iter().map(|a| a.as_str()).collect();
-            s = format!("Signed<{s}, {}>", actors.join(" | "));
+        if !self.signers.is_empty() {
+            s = format!("Signed<{s}, {}>", self.signers.display_compact());
         } else if self.is_draft {
             s = format!("Draft<{s}>");
         }
@@ -125,6 +175,18 @@ impl ProofType {
         }
         s
     }
+}
+
+/// Typed host-declared operation inside a `service(...)` seal.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OpSpec {
+    pub name: String,
+    pub params: Vec<Param>,
+    pub mutates: bool,
+    pub is_sanitizer: bool,
+    pub cost_cents: u64,
+    pub undo_op: Option<String>,
+    pub span: Span,
 }
 
 /// Atom 2: Capability Seal.
@@ -158,14 +220,14 @@ pub enum SealKind {
     },
     Critic {
         critic_id: String,
-        min_score_bps: u32, // e.g., 9400 = 0.94
+        min_score_bps: u32,
     },
     Service {
         service_id: String,
-        /// If non-empty, mutating ops on this service require input signed by one of these actors.
         requires_signed_by: BTreeSet<String>,
         accepts_max_conf: Confidentiality,
         requires_min_integ: Integrity,
+        ops: BTreeMap<String, OpSpec>,
     },
     SecretBridge {
         keychain_item: String,
@@ -182,6 +244,15 @@ pub enum SealKind {
         on_other_domain: String,
         deny_desktop: BTreeSet<String>,
     },
+}
+
+/// Structured, validated Saga undo invocation (`undo { service.op(args...) }`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UndoCall {
+    pub service: String,
+    pub op: String,
+    pub arg_refs: Vec<String>,
+    pub span: Span,
 }
 
 /// Atom 3: Two-Variant Durable Node (`Step` | `Park`).
@@ -217,8 +288,12 @@ pub struct StepNode {
     pub using_seal: Option<String>,
     pub auth_secret: Option<String>,
     pub checks: Vec<String>,
-    pub undo: Option<String>,
+    pub undo: Option<UndoCall>,
     pub on_check_fail_loop: Option<String>,
+    /// Tracks whether the source explicitly set these (banned in AI track mode when catalog is authoritative!)
+    pub explicit_mutates: Option<bool>,
+    pub explicit_sanitizer: Option<bool>,
+    pub explicit_cost_cents: Option<u64>,
     pub mutates_external: bool,
     pub is_sanitizer: bool,
     pub requires_signed_by: BTreeSet<String>,
@@ -252,7 +327,7 @@ pub struct GraduateRule {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ParkOutcome {
-    pub trigger: String, // "ship" | "approve" | "revise" | "reject" | "deny" | "timeout" | "escalate"
+    pub trigger: String,
     pub action: ParkAction,
 }
 
@@ -282,8 +357,17 @@ pub struct TrackDecl {
     pub span: Span,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FileRole {
+    /// Combined standalone file (`rail 1`)
+    Combined,
+    /// Host-owned, read-only capability catalog (`catalog 1`)
+    Catalog,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Program {
+    pub role: FileRole,
     pub rail_version: u32,
     pub imports: Vec<String>,
     pub seals: Vec<SealDecl>,

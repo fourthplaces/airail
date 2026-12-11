@@ -1,8 +1,9 @@
-//! The single `rail` CLI binary:
-//!   rail check <file.rail>
-//!   rail sign  <file.rail>
-//!   rail sim   <file.rail> [--scenarios 1000] [--seed 42]
-//!   rail build <file.rail> [--out generated/]
+//! The single `rail` CLI binary (v0.2 Hardened):
+//!   rail check <file.rail> [--catalog <host.catalog.rail>]
+//!   rail sign  <file.rail> [--catalog <host.catalog.rail>]
+//!   rail sim   <file.rail> [--catalog <host.catalog.rail>] [--scenarios 1000] [--seed 42]
+//!   rail build <file.rail> [--catalog <host.catalog.rail>] [--out generated/]
+//!   rail dev   <file.rail> [--catalog <host.catalog.rail>] [--port 4180]
 
 mod dev_server;
 
@@ -12,7 +13,7 @@ use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
 use airail_codegen::emit_all;
-use airail_core::compile;
+use airail_core::{compile, compile_with_catalog};
 use airail_core::contract::{ContractDiffStatus, TrustContract};
 use airail_sim::{run_simulation, SimConfig};
 
@@ -28,14 +29,25 @@ fn lock_path_for(rail_file: &Path) -> PathBuf {
 
 fn usage() {
     eprintln!(
-        "Air Rail (`rail`) v0.1.0\n\
+        "Air Rail (`rail`) v0.2.0 (Hardened)\n\
          Usage:\n\
-         \x20 rail check <file.rail>                        Parse, proof-typecheck, print 6-line Trust Contract & diff lockfile\n\
-         \x20 rail sign  <file.rail>                        Sign and write <name>.contract.lock\n\
-         \x20 rail sim   <file.rail> [--scenarios N]        Run fast-forward adversarial chaos simulator\n\
-         \x20 rail build <file.rail> [--out <dir>]          Emit Rust, TypeScript, Paperclip (.pc), and Seatbelt (.sb)\n\
+         \x20 rail check <file.rail> [--catalog <c.rail>]   Parse, proof-typecheck, print 6-line Trust Contract & diff lockfile\n\
+         \x20 rail sign  <file.rail> [--catalog <c.rail>]   Sign and write tamper-checked <name>.contract.lock\n\
+         \x20 rail sim   <file.rail> [--scenarios N]        Run deterministic state-machine model check\n\
+         \x20 rail build <file.rail> [--out <dir>]          Emit phantom-typed Rust, TS, Paperclip (.pc), and hardened Seatbelt (.sb)\n\
          \x20 rail dev   <file.rail> [--port 4180]          Launch live Air Rail Sidecar (Tim's Curtain + QA Pool + Sim)"
     );
+}
+
+fn find_flag(args: &[String], flag: &str) -> Option<String> {
+    let mut i = 3;
+    while i + 1 < args.len() {
+        if args[i] == flag {
+            return Some(args[i + 1].clone());
+        }
+        i += 1;
+    }
+    None
 }
 
 fn main() -> ExitCode {
@@ -46,6 +58,7 @@ fn main() -> ExitCode {
     }
     let cmd = args[1].as_str();
     let file = PathBuf::from(&args[2]);
+    let catalog_path = find_flag(&args, "--catalog").map(PathBuf::from);
 
     let src = match fs::read_to_string(&file) {
         Ok(s) => s,
@@ -55,7 +68,20 @@ fn main() -> ExitCode {
         }
     };
 
-    let verified = match compile(&src) {
+    let compiled = if let Some(cat_p) = &catalog_path {
+        let cat_src = match fs::read_to_string(cat_p) {
+            Ok(s) => s,
+            Err(e) => {
+                eprintln!("error: failed to read catalog `{}`: {e}", cat_p.display());
+                return ExitCode::from(1);
+            }
+        };
+        compile_with_catalog(&cat_src, &src)
+    } else {
+        compile(&src)
+    };
+
+    let verified = match compiled {
         Ok(v) => v,
         Err(errs) => {
             eprintln!(
@@ -78,9 +104,9 @@ fn main() -> ExitCode {
             println!("{}\n", contract.render_six_line_card());
             let lock_path = lock_path_for(&file);
             if lock_path.exists() {
-                if let Ok(lock_src) = fs::read_to_string(&lock_path) {
-                    if let Ok(locked) = TrustContract::parse_lockfile(&lock_src) {
-                        match contract.diff_against(&locked) {
+                match fs::read_to_string(&lock_path) {
+                    Ok(lock_src) => match TrustContract::parse_lockfile(&lock_src) {
+                        Ok(locked) => match contract.diff_against(&locked) {
                             ContractDiffStatus::Identical => {
                                 println!("LOCKFILE: MATCH ({}) — zero-nag deploy allowed.", lock_path.display());
                             }
@@ -101,7 +127,15 @@ fn main() -> ExitCode {
                                 eprintln!("\nRun `rail sign {}` to approve.", file.display());
                                 return ExitCode::from(3);
                             }
+                        },
+                        Err(tamper_err) => {
+                            eprintln!("LOCKFILE ERROR ({}): {tamper_err}", lock_path.display());
+                            return ExitCode::from(4);
                         }
+                    },
+                    Err(e) => {
+                        eprintln!("error: failed to read `{}`: {e}", lock_path.display());
+                        return ExitCode::from(1);
                     }
                 }
             } else {
@@ -121,27 +155,17 @@ fn main() -> ExitCode {
                 eprintln!("error: failed to write `{}`: {e}", lock_path.display());
                 return ExitCode::from(1);
             }
-            println!(
-                "SIGNED: wrote `{}` (sha256:{}).",
-                lock_path.display(),
-                &contract.digest[..12]
-            );
+            println!("SIGNED: wrote `{}` (sha256:{}).", lock_path.display(), &contract.digest[..12]);
             ExitCode::SUCCESS
         }
 
         "sim" => {
             let mut cfg = SimConfig::default();
-            let mut i = 3;
-            while i < args.len() {
-                if args[i] == "--scenarios" && i + 1 < args.len() {
-                    cfg.scenarios = args[i + 1].parse().unwrap_or(1000);
-                    i += 2;
-                } else if args[i] == "--seed" && i + 1 < args.len() {
-                    cfg.seed = args[i + 1].parse().unwrap_or(42);
-                    i += 2;
-                } else {
-                    i += 1;
-                }
+            if let Some(s) = find_flag(&args, "--scenarios") {
+                cfg.scenarios = s.parse().unwrap_or(1000);
+            }
+            if let Some(s) = find_flag(&args, "--seed") {
+                cfg.seed = s.parse().unwrap_or(42);
             }
             let report = run_simulation(&verified, &cfg);
             println!("{}", report.render_summary());
@@ -156,16 +180,9 @@ fn main() -> ExitCode {
         }
 
         "build" => {
-            let mut out_dir = PathBuf::from("generated");
-            let mut i = 3;
-            while i < args.len() {
-                if args[i] == "--out" && i + 1 < args.len() {
-                    out_dir = PathBuf::from(&args[i + 1]);
-                    i += 2;
-                } else {
-                    i += 1;
-                }
-            }
+            let out_dir = find_flag(&args, "--out")
+                .map(PathBuf::from)
+                .unwrap_or_else(|| PathBuf::from("generated"));
             let bundle = emit_all(&verified);
             if let Err(e) = fs::create_dir_all(&out_dir) {
                 eprintln!("error: failed to create `{}`: {e}", out_dir.display());
@@ -209,16 +226,9 @@ fn main() -> ExitCode {
         }
 
         "dev" => {
-            let mut port: u16 = 4180;
-            let mut i = 3;
-            while i < args.len() {
-                if args[i] == "--port" && i + 1 < args.len() {
-                    port = args[i + 1].parse().unwrap_or(4180);
-                    i += 2;
-                } else {
-                    i += 1;
-                }
-            }
+            let port: u16 = find_flag(&args, "--port")
+                .and_then(|s| s.parse().ok())
+                .unwrap_or(4180);
             let file_name = file
                 .file_name()
                 .and_then(|s| s.to_str())

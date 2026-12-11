@@ -1,9 +1,8 @@
-//! Trust Contract Compiler & `rail.contract.lock` Ratchet.
-//! Compiles a VerifiedProgram into a deterministic 6-line human-readable contract
-//! and computes whether a new revision is `Identical`, `Tightened` (zero-nag deploy),
-//! or `Escalated` (requires human FaceID/Passkey re-signature).
+//! Trust Contract Compiler & `rail.contract.lock` Ratchet (v0.2 Hardened):
+//! - Covers budget, rounds, TTL, quorums, graduate thresholds, undo coverage, domains, paths, secrets, gates.
+//! - Verifies SHA-256 body digest on `parse_lockfile` (fails loud on tampered lockfiles!).
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write;
 
 use crate::ast::*;
@@ -15,6 +14,10 @@ pub struct TrustContract {
     pub digest: String,
     pub track_names: BTreeSet<String>,
     pub human_gates: BTreeSet<String>,
+    /// Per-gate quorum counts (`track.switch` -> quorum)
+    pub gate_quorums: BTreeMap<String, u32>,
+    /// Per-gate graduate thresholds (`track.switch` -> (min_match_pct, window_runs))
+    pub gate_graduates: BTreeMap<String, (u32, u32)>,
     pub allow_domains: BTreeSet<String>,
     pub rw_paths: BTreeSet<String>,
     pub forbid_paths: BTreeSet<String>,
@@ -40,6 +43,8 @@ impl TrustContract {
     pub fn from_verified(vp: &VerifiedProgram) -> Self {
         let mut track_names = BTreeSet::new();
         let mut human_gates = BTreeSet::new();
+        let mut gate_quorums = BTreeMap::new();
+        let mut gate_graduates = BTreeMap::new();
         let mut allow_domains = BTreeSet::new();
         let mut rw_paths = BTreeSet::new();
         let mut forbid_paths = BTreeSet::new();
@@ -69,17 +74,11 @@ impl TrustContract {
                     allow_domains.extend(net.iter().cloned());
                     deny_desktop.extend(desk.iter().cloned());
                 }
-                SealKind::SecretBridge {
-                    keychain_item,
-                    pinned_hosts,
-                    ..
-                } => {
+                SealKind::SecretBridge { keychain_item, pinned_hosts, .. } => {
                     let hosts: Vec<&str> = pinned_hosts.iter().map(|h| h.as_str()).collect();
                     secret_bridges.insert(format!("{keychain_item}@{}", hosts.join(",")));
                 }
-                SealKind::Model {
-                    accepts_max_conf, ..
-                } => {
+                SealKind::Model { accepts_max_conf, .. } => {
                     if *accepts_max_conf > max_cloud_conf {
                         max_cloud_conf = *accepts_max_conf;
                     }
@@ -97,8 +96,13 @@ impl TrustContract {
             for n in &t.nodes {
                 match n {
                     Node::Park(p) => {
+                        let key = format!("{}.{}", t.name, p.name);
                         let actors = p.actors.join("|");
-                        human_gates.insert(format!("{}.{}({})", t.name, p.name, actors));
+                        human_gates.insert(format!("{key}({actors})"));
+                        gate_quorums.insert(key.clone(), p.quorum);
+                        if let Some(g) = &p.graduate {
+                            gate_graduates.insert(key, (g.min_match_pct, g.window_runs));
+                        }
                     }
                     Node::Step(s) => {
                         if s.mutates_external {
@@ -116,6 +120,8 @@ impl TrustContract {
             digest: String::new(),
             track_names,
             human_gates,
+            gate_quorums,
+            gate_graduates,
             allow_domains,
             rw_paths,
             forbid_paths,
@@ -129,8 +135,7 @@ impl TrustContract {
             mutating_steps_total,
             mutating_steps_with_undo,
         };
-        let canonical = c.to_lockfile_body();
-        c.digest = sha256_hex(canonical.as_bytes());
+        c.digest = sha256_hex(c.to_lockfile_body().as_bytes());
         c
     }
 
@@ -138,6 +143,18 @@ impl TrustContract {
         let mut s = String::new();
         let _ = writeln!(&mut s, "tracks={}", join_set(&self.track_names));
         let _ = writeln!(&mut s, "human_gates={}", join_set(&self.human_gates));
+        let quorums: Vec<String> = self
+            .gate_quorums
+            .iter()
+            .map(|(k, v)| format!("{k}:{v}"))
+            .collect();
+        let _ = writeln!(&mut s, "gate_quorums={}", quorums.join(","));
+        let grads: Vec<String> = self
+            .gate_graduates
+            .iter()
+            .map(|(k, (pct, win))| format!("{k}:{pct}/{win}"))
+            .collect();
+        let _ = writeln!(&mut s, "gate_graduates={}", grads.join(","));
         let _ = writeln!(&mut s, "allow_domains={}", join_set(&self.allow_domains));
         let _ = writeln!(&mut s, "rw_paths={}", join_set(&self.rw_paths));
         let _ = writeln!(&mut s, "forbid_paths={}", join_set(&self.forbid_paths));
@@ -161,8 +178,9 @@ impl TrustContract {
         )
     }
 
+    /// Parses lockfile AND verifies `sha256(body) == digest` (fails loud on tampering!).
     pub fn parse_lockfile(src: &str) -> Result<Self, String> {
-        let mut map = std::collections::BTreeMap::new();
+        let mut map = BTreeMap::new();
         for line in src.lines() {
             let line = line.trim();
             if line.is_empty() || line.starts_with('#') {
@@ -177,19 +195,42 @@ impl TrustContract {
                 .copied()
                 .unwrap_or("")
                 .split(',')
+                .map(|x| x.trim())
                 .filter(|x| !x.is_empty())
                 .map(|x| x.to_string())
                 .collect()
         };
+        let mut gate_quorums = BTreeMap::new();
+        for item in map.get("gate_quorums").copied().unwrap_or("").split(',').filter(|x| !x.is_empty()) {
+            if let Some((k, v)) = item.rsplit_once(':') {
+                if let Ok(q) = v.parse::<u32>() {
+                    gate_quorums.insert(k.to_string(), q);
+                }
+            }
+        }
+        let mut gate_graduates = BTreeMap::new();
+        for item in map.get("gate_graduates").copied().unwrap_or("").split(',').filter(|x| !x.is_empty()) {
+            if let Some((k, v)) = item.rsplit_once(':') {
+                if let Some((pct, win)) = v.split_once('/') {
+                    if let (Ok(p), Ok(w)) = (pct.parse::<u32>(), win.parse::<u32>()) {
+                        gate_graduates.insert(k.to_string(), (p, w));
+                    }
+                }
+            }
+        }
+        let declared_digest = map
+            .get("digest")
+            .copied()
+            .unwrap_or("")
+            .trim_start_matches("sha256:")
+            .to_string();
+
         let c = Self {
-            digest: map
-                .get("digest")
-                .copied()
-                .unwrap_or("")
-                .trim_start_matches("sha256:")
-                .to_string(),
+            digest: declared_digest.clone(),
             track_names: get_set("tracks"),
             human_gates: get_set("human_gates"),
+            gate_quorums,
+            gate_graduates,
             allow_domains: get_set("allow_domains"),
             rw_paths: get_set("rw_paths"),
             forbid_paths: get_set("forbid_paths"),
@@ -206,13 +247,16 @@ impl TrustContract {
             mutating_steps_total: map.get("mutating_total").and_then(|v| v.parse().ok()).unwrap_or(0),
             mutating_steps_with_undo: map.get("mutating_undo").and_then(|v| v.parse().ok()).unwrap_or(0),
         };
+
+        let computed = sha256_hex(c.to_lockfile_body().as_bytes());
+        if declared_digest.is_empty() || computed != declared_digest {
+            return Err(format!(
+                "LOCKFILE TAMPERED: declared digest `{declared_digest}` != computed `{computed}`"
+            ));
+        }
         Ok(c)
     }
 
-    /// Monotonic Trust Ratchet (`new <= locked`):
-    /// - `Identical`: exact same digest
-    /// - `Tightened`: strictly narrower privileges (safe zero-nag deploy)
-    /// - `Escalated`: wider privileges or removed gate (MUST re-sign with FaceID/Passkey!)
     pub fn diff_against(&self, locked: &TrustContract) -> ContractDiffStatus {
         if self.digest == locked.digest {
             return ContractDiffStatus::Identical;
@@ -234,11 +278,57 @@ impl TrustContract {
             ));
         }
 
+        if self.max_rounds > locked.max_rounds {
+            escalations.push(format!("~ max_rounds: {} -> {} [WIDENED]", locked.max_rounds, self.max_rounds));
+        } else if self.max_rounds < locked.max_rounds {
+            tightenings.push(format!("~ max_rounds: {} -> {} [TIGHTENED]", locked.max_rounds, self.max_rounds));
+        }
+
+        if self.max_ttl_hours > locked.max_ttl_hours {
+            escalations.push(format!("~ max_ttl: {}h -> {}h [WIDENED]", locked.max_ttl_hours, self.max_ttl_hours));
+        }
+
         if self.max_cloud_conf > locked.max_cloud_conf {
             escalations.push(format!(
                 "~ model confidentiality: {} -> {} [WIDENED]",
                 locked.max_cloud_conf.as_str(),
                 self.max_cloud_conf.as_str()
+            ));
+        }
+
+        // Quorum weakening check (`2 -> 1`)
+        for (gate, locked_q) in &locked.gate_quorums {
+            match self.gate_quorums.get(gate) {
+                Some(new_q) if new_q < locked_q => {
+                    escalations.push(format!("~ quorum({gate}): {locked_q} -> {new_q} [WEAKENED QUORUM]"));
+                }
+                Some(new_q) if new_q > locked_q => {
+                    tightenings.push(format!("~ quorum({gate}): {locked_q} -> {new_q} [STRONGER QUORUM]"));
+                }
+                None => escalations.push(format!("- gate({gate}): removed [WEAKENED]")),
+                _ => {}
+            }
+        }
+
+        // Graduate threshold weakening check (`96%/40 -> 80%/5` or adding autopilot where none existed!)
+        for (gate, (new_pct, new_win)) in &self.gate_graduates {
+            match locked.gate_graduates.get(gate) {
+                None => escalations.push(format!("+ graduate({gate}): {new_pct}%/{new_win} [NEW AUTOPILOT RAMP]")),
+                Some((old_pct, old_win)) if new_pct < old_pct || new_win < old_win => {
+                    escalations.push(format!(
+                        "~ graduate({gate}): {old_pct}%/{old_win} -> {new_pct}%/{new_win} [WEAKENED AUTOPILOT BAR]"
+                    ));
+                }
+                _ => {}
+            }
+        }
+
+        // Undo coverage regression check
+        let old_unprotected = locked.mutating_steps_total.saturating_sub(locked.mutating_steps_with_undo);
+        let new_unprotected = self.mutating_steps_total.saturating_sub(self.mutating_steps_with_undo);
+        if new_unprotected > old_unprotected {
+            escalations.push(format!(
+                "~ mutating steps without undo: {old_unprotected} -> {new_unprotected} [WEAKENED ROLLBACK]"
             ));
         }
 
@@ -248,7 +338,6 @@ impl TrustContract {
         for d in locked.allow_domains.difference(&self.allow_domains) {
             tightenings.push(format!("- allow_net: \"{d}\" [TIGHTENED]"));
         }
-
         for p in self.rw_paths.difference(&locked.rw_paths) {
             escalations.push(format!("+ rw_path: \"{p}\" [NEW WRITE ROOT]"));
         }
@@ -275,23 +364,10 @@ impl TrustContract {
         }
     }
 
-    /// Renders the signature 6-line human-readable Trust Contract card.
     pub fn render_six_line_card(&self) -> String {
-        let tracks = if self.track_names.is_empty() {
-            "(none)".into()
-        } else {
-            join_set(&self.track_names)
-        };
-        let gates = if self.human_gates.is_empty() {
-            "none (fully autonomous)".into()
-        } else {
-            join_set(&self.human_gates)
-        };
-        let net = if self.allow_domains.is_empty() {
-            "none declared (service-scoped)".into()
-        } else {
-            join_set(&self.allow_domains)
-        };
+        let tracks = if self.track_names.is_empty() { "(none)".into() } else { join_set(&self.track_names) };
+        let gates = if self.human_gates.is_empty() { "none (fully autonomous)".into() } else { join_set(&self.human_gates) };
+        let net = if self.allow_domains.is_empty() { "none declared (service-scoped)".into() } else { join_set(&self.allow_domains) };
         let sealed = if self.forbid_paths.is_empty() {
             format!("max model confidentiality = {}", self.max_cloud_conf.as_str())
         } else {

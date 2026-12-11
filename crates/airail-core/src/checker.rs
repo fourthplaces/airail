@@ -1,22 +1,23 @@
-//! Deterministic proof-carrying typechecker, 2D taint analyzer, budget verifier,
-//! Saga undo completeness checker, and monotonic `Seal <= Seal` attenuation engine.
+//! Deterministic proof-carrying typechecker (v0.2 Hardened):
+//! - P0-1: Only `switch` (`Node::Park`) may mint `Signed<_, Actor>` (`E303`).
+//! - P0-2: `check_with_catalog` enforces host-owned capability seals & forbids AI overrides (`E901`, `E902`).
+//! - P0-3: Per-parameter proof binding (kills confused-deputy argument pooling!).
+//! - P1-2: Exact `AllOf` (AND) vs `OneOf` (OR) signer proof checking (`E304`).
+//! - P1-3: Validated structured `UndoCall` (verifies service exists & matches catalog `undo_op`).
 
 use std::collections::{BTreeMap, BTreeSet};
 
 use crate::ast::*;
 
-/// Verified, checked program ready for Trust Contract generation, polyglot codegen, or simulation.
 #[derive(Debug, Clone)]
 pub struct VerifiedProgram {
     pub program: Program,
-    /// Worst-case computed spend across all tracks (in cents).
     pub worst_case_budget_cents: u64,
-    /// Resolved output type of every node (`track.node` -> `ProofType`).
     pub node_types: BTreeMap<String, ProofType>,
+    pub used_host_catalog: bool,
 }
 
-/// Atom 2 Monotonic Partial Order (`child <= parent`):
-/// Returns `Ok(())` iff `child` grants strictly equal or fewer privileges than `parent`.
+/// Atom 2 Monotonic Partial Order (`child <= parent`).
 pub fn seal_is_within(child: &SealKind, parent: &SealKind) -> Result<(), Vec<String>> {
     let mut violations = Vec::new();
     match (child, parent) {
@@ -70,16 +71,8 @@ pub fn seal_is_within(child: &SealKind, parent: &SealKind) -> Result<(), Vec<Str
             }
         }
         (
-            SealKind::Model {
-                accepts_max_conf: c_conf,
-                budget_cents: c_bud,
-                ..
-            },
-            SealKind::Model {
-                accepts_max_conf: p_conf,
-                budget_cents: p_bud,
-                ..
-            },
+            SealKind::Model { accepts_max_conf: c_conf, budget_cents: c_bud, .. },
+            SealKind::Model { accepts_max_conf: p_conf, budget_cents: p_bud, .. },
         ) => {
             if c_conf > p_conf {
                 violations.push(format!(
@@ -100,22 +93,79 @@ pub fn seal_is_within(child: &SealKind, parent: &SealKind) -> Result<(), Vec<Str
                 }
             }
         }
-        _ => {
-            violations.push("incompatible seal kinds cannot attenuate across types".into());
-        }
+        _ => violations.push("incompatible seal kinds cannot attenuate across types".into()),
     }
-    if violations.is_empty() {
-        Ok(())
-    } else {
-        Err(violations)
-    }
+    if violations.is_empty() { Ok(()) } else { Err(violations) }
 }
 
 pub fn check(program: Program) -> Result<VerifiedProgram, Vec<Diagnostic>> {
-    let mut errors = Vec::new();
-    let mut seals: BTreeMap<String, &SealDecl> = BTreeMap::new();
+    check_internal(None, program)
+}
 
-    // 1. Validate seals
+/// Strict AI-safe compilation mode:
+/// `catalog` is host-owned and read-only; `track_prog` may NOT redefine capability seals
+/// or override host-declared `cost`, `mutates`, or `sanitizer` flags!
+pub fn check_with_catalog(catalog: Program, track_prog: Program) -> Result<VerifiedProgram, Vec<Diagnostic>> {
+    check_internal(Some(catalog), track_prog)
+}
+
+fn check_internal(
+    catalog: Option<Program>,
+    mut program: Program,
+) -> Result<VerifiedProgram, Vec<Diagnostic>> {
+    let mut errors = Vec::new();
+    let used_host_catalog = catalog.is_some();
+
+    // P0-2: Merge host-owned catalog seals and reject unauthorized seal redefinitions in AI track!
+    let mut seals_owned: Vec<SealDecl> = Vec::new();
+    let mut host_seal_names = BTreeSet::new();
+
+    if let Some(cat) = catalog {
+        if !cat.tracks.is_empty() {
+            errors.push(Diagnostic {
+                code: "E900",
+                message: "host catalog file must declare `seal`s only (no `track`s)".into(),
+                hint: None,
+                span: cat.tracks[0].span,
+            });
+        }
+        for s in cat.seals {
+            host_seal_names.insert(s.name.clone());
+            seals_owned.push(s);
+        }
+        for s in &program.seals {
+            if host_seal_names.contains(&s.name) {
+                errors.push(Diagnostic {
+                    code: "E901",
+                    message: format!("AI track cannot redefine host catalog seal `{}`", s.name),
+                    hint: Some("reference the host seal directly without redeclaring it".into()),
+                    span: s.span,
+                });
+            } else {
+                // In strict catalog mode, tracks cannot invent new services, secrets, models, or OS fences!
+                match &s.kind {
+                    SealKind::Service { .. }
+                    | SealKind::SecretBridge { .. }
+                    | SealKind::OsFence { .. }
+                    | SealKind::Model { .. } => {
+                        errors.push(Diagnostic {
+                            code: "E901",
+                            message: format!(
+                                "AI track cannot declare capability seal `{}` when compiling against a host catalog",
+                                s.name
+                            ),
+                            hint: Some("declare services, models, secrets, and fences in the host-owned catalog file".into()),
+                            span: s.span,
+                        });
+                    }
+                    _ => seals_owned.push(s.clone()),
+                }
+            }
+        }
+        program.seals = seals_owned;
+    }
+
+    let mut seals: BTreeMap<String, &SealDecl> = BTreeMap::new();
     for s in &program.seals {
         if seals.insert(s.name.clone(), s).is_some() {
             errors.push(Diagnostic {
@@ -139,7 +189,61 @@ pub fn check(program: Program) -> Result<VerifiedProgram, Vec<Diagnostic>> {
     let mut node_types: BTreeMap<String, ProofType> = BTreeMap::new();
     let mut worst_case_budget_cents = 0u64;
 
-    // 2. Validate every track
+    // Resolve host op specs onto StepNodes before checking (mutable pass)
+    for track in &mut program.tracks {
+        for node in &mut track.nodes {
+            if let Node::Step(step) = node {
+                if let Some(d) = seals.get(&step.service).copied() {
+                    if let SealKind::Service { ops, .. } = &d.kind {
+                        if let Some(op_spec) = ops.get(&step.op) {
+                            if used_host_catalog {
+                                if step.explicit_cost_cents.is_some()
+                                    || step.explicit_mutates.is_some()
+                                    || step.explicit_sanitizer.is_some()
+                                {
+                                    errors.push(Diagnostic {
+                                        code: "E902",
+                                        message: format!(
+                                            "step `{}` cannot override host-owned `cost`, `mutates`, or `sanitizer` declared on `{}.{}`",
+                                            step.name, step.service, step.op
+                                        ),
+                                        hint: Some("remove `cost`/`mutates`/`sanitizer` from the AI track; values are inherited authoritatively from the catalog".into()),
+                                        span: step.span,
+                                    });
+                                }
+                            }
+                            // Authoritatively inherit from op_spec
+                            step.cost_cents = op_spec.cost_cents;
+                            step.mutates_external = op_spec.mutates;
+                            step.is_sanitizer = op_spec.is_sanitizer;
+                        } else if used_host_catalog && !ops.is_empty() {
+                            errors.push(Diagnostic {
+                                code: "E903",
+                                message: format!(
+                                    "step `{}` calls undeclared operation `{}.{}` (not in host catalog)",
+                                    step.name, step.service, step.op
+                                ),
+                                hint: Some(format!(
+                                    "allowed ops on `{}`: {}",
+                                    step.service,
+                                    ops.keys().cloned().collect::<Vec<_>>().join(", ")
+                                )),
+                                span: step.span,
+                            });
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // Re-borrow immutable seals map after mutating tracks
+    let seals: BTreeMap<String, &SealDecl> = program
+        .seals
+        .iter()
+        .map(|s| (s.name.clone(), s))
+        .collect();
+
     for track in &program.tracks {
         if !seen_tracks.insert(track.name.clone()) {
             errors.push(Diagnostic {
@@ -181,21 +285,16 @@ pub fn check(program: Program) -> Result<VerifiedProgram, Vec<Diagnostic>> {
                 Node::Step(step) => {
                     step_names.insert(step.name.clone());
 
-                    // Validate service seal exists
                     let svc_seal = seals.get(&step.service).copied();
                     if svc_seal.is_none() {
                         errors.push(Diagnostic {
                             code: "E201",
-                            message: format!(
-                                "step `{}` references unknown service/seal `{}`",
-                                step.name, step.service
-                            ),
+                            message: format!("step `{}` references unknown service/seal `{}`", step.name, step.service),
                             hint: Some(format!("declare `seal {} = service(\"...\")`", step.service)),
                             span: step.span,
                         });
                     }
 
-                    // Validate `using` model/critic seal if specified
                     let using_seal_decl = if let Some(u) = &step.using_seal {
                         match seals.get(u).copied() {
                             Some(d) => Some(d),
@@ -213,7 +312,6 @@ pub fn check(program: Program) -> Result<VerifiedProgram, Vec<Diagnostic>> {
                         None
                     };
 
-                    // Validate `auth` secret seal if specified
                     if let Some(sec) = &step.auth_secret {
                         match seals.get(sec) {
                             Some(d) if matches!(d.kind, SealKind::SecretBridge { .. }) => {}
@@ -232,29 +330,31 @@ pub fn check(program: Program) -> Result<VerifiedProgram, Vec<Diagnostic>> {
                         }
                     }
 
-                    // Aggregate required signers from both step and service seal
                     let mut req_signers = step.requires_signed_by.clone();
                     let mut svc_max_conf = Confidentiality::Secret;
                     let mut svc_min_integ = Integrity::Untrusted;
+                    let mut op_spec: Option<&OpSpec> = None;
+
                     if let Some(d) = svc_seal {
                         if let SealKind::Service {
                             requires_signed_by,
                             accepts_max_conf,
                             requires_min_integ,
+                            ops,
                             ..
                         } = &d.kind
                         {
                             req_signers.extend(requires_signed_by.iter().cloned());
                             svc_max_conf = *accepts_max_conf;
                             svc_min_integ = *requires_min_integ;
+                            op_spec = ops.get(&step.op);
                         }
                     }
 
-                    // Inspect every input argument's ProofType
                     let mut max_in_conf = Confidentiality::Public;
                     let mut min_in_integ = Integrity::Trusted;
-                    let mut satisfied_signers = BTreeSet::new();
                     let mut any_input_fresh = false;
+                    let mut resolved_args: Vec<(String, ProofType)> = Vec::new();
 
                     for arg in &step.arg_refs {
                         if let Some(arg_ty) = env.get(arg) {
@@ -269,16 +369,10 @@ pub fn check(program: Program) -> Result<VerifiedProgram, Vec<Diagnostic>> {
                                     span: step.span,
                                 });
                             }
-                            if arg_ty.conf > max_in_conf {
-                                max_in_conf = arg_ty.conf;
-                            }
-                            if arg_ty.integ < min_in_integ {
-                                min_in_integ = arg_ty.integ;
-                            }
-                            if arg_ty.is_fresh {
-                                any_input_fresh = true;
-                            }
-                            satisfied_signers.extend(arg_ty.signed_by.iter().cloned());
+                            if arg_ty.conf > max_in_conf { max_in_conf = arg_ty.conf; }
+                            if arg_ty.integ < min_in_integ { min_in_integ = arg_ty.integ; }
+                            if arg_ty.is_fresh { any_input_fresh = true; }
+                            resolved_args.push((arg.clone(), arg_ty.clone()));
                         } else if !seals.contains_key(arg) {
                             errors.push(Diagnostic {
                                 code: "E204",
@@ -289,38 +383,113 @@ pub fn check(program: Program) -> Result<VerifiedProgram, Vec<Diagnostic>> {
                         }
                     }
 
-                    // PROOF-CARRYING GATE CHECK (E301): Cannot bypass required human/critic sign-off!
+                    // P0-3: PER-PARAMETER TYPED PROOF CHECKING (when op_spec declares params!)
+                    if let Some(spec) = op_spec {
+                        if resolved_args.len() != spec.params.len() {
+                            errors.push(Diagnostic {
+                                code: "E305",
+                                message: format!(
+                                    "step `{}` calls `{}.{}` with {} arg(s), expected {}",
+                                    step.name, step.service, step.op, resolved_args.len(), spec.params.len()
+                                ),
+                                hint: None,
+                                span: step.span,
+                            });
+                        } else {
+                            for ((arg_name, arg_ty), param) in resolved_args.iter().zip(spec.params.iter()) {
+                                if arg_ty.base != param.ty.base {
+                                    errors.push(Diagnostic {
+                                        code: "E305",
+                                        message: format!(
+                                            "argument `{arg_name}` to `{}.{}` has base type `{}`, expected `{}`",
+                                            step.service, step.op, arg_ty.base, param.ty.base
+                                        ),
+                                        hint: None,
+                                        span: step.span,
+                                    });
+                                }
+                                // Exact parameter signer proof (P0-3 + P1-2)!
+                                if !param.ty.signers.is_empty() {
+                                    let allowed = param.ty.signers.actors();
+                                    if !arg_ty.signers.satisfies_any_of(&allowed) {
+                                        let allowed_s: Vec<&str> = allowed.iter().map(|s| s.as_str()).collect();
+                                        errors.push(Diagnostic {
+                                            code: "E301",
+                                            message: format!(
+                                                "parameter `{}` (`{arg_name}`) of `{}.{}` requires `Signed<{}, {}>`, got `{}`",
+                                                param.name,
+                                                step.service,
+                                                step.op,
+                                                param.ty.base,
+                                                allowed_s.join(" | "),
+                                                arg_ty.display_compact()
+                                            ),
+                                            hint: Some(format!(
+                                                "route `{arg_name}` directly through a `switch` owned exclusively by `{}`",
+                                                allowed_s.join(" | ")
+                                            )),
+                                            span: step.span,
+                                        });
+                                    }
+                                }
+                            }
+                        }
+                    }
+
+                    // Service-level `requires_signed_by` check (hardened against P0-3 argument pooling + P1-2 OR inflation!):
                     if !req_signers.is_empty() {
-                        let has_valid_signer = req_signers.iter().any(|r| satisfied_signers.contains(r));
-                        if !has_valid_signer {
+                        // P0-3 fix: NEVER allow an unsigned Draft<_> argument to ride alongside a signed decoy!
+                        let unsigned_draft = resolved_args
+                            .iter()
+                            .find(|(_, ty)| ty.is_draft && !ty.signers.satisfies_any_of(&req_signers));
+                        let has_valid_arg = resolved_args
+                            .iter()
+                            .any(|(_, ty)| ty.signers.satisfies_any_of(&req_signers));
+
+                        if let Some((draft_name, draft_ty)) = unsigned_draft {
                             let req_list: Vec<&str> = req_signers.iter().map(|s| s.as_str()).collect();
                             errors.push(Diagnostic {
                                 code: "E301",
                                 message: format!(
-                                    "step `{}` ({}.{}) requires input `Signed<_, {}>`, which is not proven on its inputs",
+                                    "step `{}` passes unsigned draft `{draft_name}` (`{}`) to `{}.{}` which requires `Signed<_, {}>`",
+                                    step.name,
+                                    draft_ty.display_compact(),
+                                    step.service,
+                                    step.op,
+                                    req_list.join(" | ")
+                                ),
+                                hint: Some("cannot launder an unsigned draft alongside another signed value".into()),
+                                span: step.span,
+                            });
+                        } else if !has_valid_arg {
+                            let req_list: Vec<&str> = req_signers.iter().map(|s| s.as_str()).collect();
+                            // Distinguish P1-2 disjunctive union inflation (`E304`) vs missing signer (`E301`)
+                            let has_overwide_union = resolved_args.iter().any(|(_, ty)| {
+                                matches!(&ty.signers, SignerProof::OneOf(u) if u.iter().any(|a| req_signers.contains(a)))
+                            });
+                            let code = if has_overwide_union { "E304" } else { "E301" };
+                            errors.push(Diagnostic {
+                                code,
+                                message: format!(
+                                    "step `{}` ({}.{}) requires input guaranteed `Signed<_, {}>`, which is not proven on its inputs",
                                     step.name,
                                     step.service,
                                     step.op,
                                     req_list.join(" | ")
                                 ),
-                                hint: Some(format!(
-                                    "route the draft through a `switch` owned by `{}` before `{}`",
-                                    req_list.join(" | "),
-                                    step.name
-                                )),
+                                hint: Some(if has_overwide_union {
+                                    "a disjunctive `OneOf` switch (`a | b`) cannot satisfy a sink that only trusts `a`; require `a` exclusively or add `b` to the sink's allowed signers".into()
+                                } else {
+                                    format!("route the draft through a `switch` owned by `{}` before `{}`", req_list.join(" | "), step.name)
+                                }),
                                 span: step.span,
                             });
                         }
                     }
 
-                    // 2D CONFIDENTIALITY CHECK (E401): Cannot leak private data into cloud model or lower-conf service!
+                    // 2D CONFIDENTIALITY CHECK (E401)
                     if let Some(d) = using_seal_decl {
-                        if let SealKind::Model {
-                            model_id,
-                            accepts_max_conf,
-                            ..
-                        } = &d.kind
-                        {
+                        if let SealKind::Model { model_id, accepts_max_conf, .. } = &d.kind {
                             if max_in_conf > *accepts_max_conf {
                                 errors.push(Diagnostic {
                                     code: "E401",
@@ -350,7 +519,7 @@ pub fn check(program: Program) -> Result<VerifiedProgram, Vec<Diagnostic>> {
                         });
                     }
 
-                    // 2D INTEGRITY CHECK (E402): Untrusted data cannot hit high-integrity external sinks without sanitizer or switch!
+                    // 2D INTEGRITY CHECK (E402)
                     if !step.is_sanitizer && min_in_integ < svc_min_integ {
                         errors.push(Diagnostic {
                             code: "E402",
@@ -360,33 +529,54 @@ pub fn check(program: Program) -> Result<VerifiedProgram, Vec<Diagnostic>> {
                                 step.service,
                                 svc_min_integ.as_str()
                             ),
-                            hint: Some("pass untrusted data through a `sanitizer: true` step or human `switch` first".into()),
+                            hint: Some("pass untrusted data through a host-declared `sanitizer` op or human `switch` first".into()),
                             span: step.span,
                         });
                     }
 
-                    // SAGA UNDO COMPLETENESS CHECK (E601)
+                    // P1-3: SAGA UNDO COMPLETENESS & VALIDATION (E601 / E604)
                     if step.mutates_external && step.undo.is_none() && !prev_was_human_park {
                         errors.push(Diagnostic {
                             code: "E601",
                             message: format!(
-                                "mutating step `{}` has neither an `undo {{ ... }}` compensator nor an immediately preceding human `switch`",
+                                "mutating step `{}` has neither a structured `undo {{ svc.op(...) }}` compensator nor an immediately preceding human `switch`",
                                 step.name
                             ),
-                            hint: Some("add `undo { ... }` so Saga rollback can clean up on downstream reject/timeout".into()),
+                            hint: Some("add `undo { <service>.<inverse_op>(...) }`".into()),
                             span: step.span,
                         });
                     }
+                    if let Some(undo) = &step.undo {
+                        if !seals.contains_key(&undo.service) {
+                            errors.push(Diagnostic {
+                                code: "E604",
+                                message: format!("`undo` on step `{}` references unknown service `{}`", step.name, undo.service),
+                                hint: None,
+                                span: undo.span,
+                            });
+                        }
+                        if let Some(spec) = op_spec {
+                            if let Some(expected_undo) = &spec.undo_op {
+                                if &undo.op != expected_undo {
+                                    errors.push(Diagnostic {
+                                        code: "E604",
+                                        message: format!(
+                                            "`undo` on `{}.{}` calls `{}`, but host catalog requires inverse op `{expected_undo}`",
+                                            step.service, step.op, undo.op
+                                        ),
+                                        hint: Some(format!("use `undo {{ {}.{expected_undo}(...) }}`", step.service)),
+                                        span: undo.span,
+                                    });
+                                }
+                            }
+                        }
+                    }
 
-                    // Validate loop target if present
                     if let Some(loop_target) = &step.on_check_fail_loop {
                         if !step_names.contains(loop_target) {
                             errors.push(Diagnostic {
                                 code: "E205",
-                                message: format!(
-                                    "step `{}` loops to unknown step `{loop_target}`",
-                                    step.name
-                                ),
+                                message: format!("step `{}` loops to unknown step `{loop_target}`", step.name),
                                 hint: None,
                                 span: step.span,
                             });
@@ -395,34 +585,35 @@ pub fn check(program: Program) -> Result<VerifiedProgram, Vec<Diagnostic>> {
                         }
                     }
 
-                    // Compute step output ProofType
-                    let mut out_ty = step
-                        .output_type
-                        .clone()
-                        .unwrap_or_else(|| ProofType::plain("Value"));
+                    // P0-1 FIX: FORBID ANY `step` FROM MINTING `Signed<_, Actor>`!
+                    let mut out_ty = step.output_type.clone().unwrap_or_else(|| ProofType::plain("Value"));
+                    if !out_ty.signers.is_empty() {
+                        errors.push(Diagnostic {
+                            code: "E303",
+                            message: format!(
+                                "forged attestation on step `{}`: a `step` cannot mint `Signed<_, {}>`",
+                                step.name,
+                                out_ty.signers.display_compact()
+                            ),
+                            hint: Some("only a `switch` owned by that actor can produce a `Signed<...>` proof".into()),
+                            span: step.span,
+                        });
+                        out_ty.signers = SignerProof::None;
+                    }
+
                     if !step.is_sanitizer {
-                        if max_in_conf > out_ty.conf {
-                            out_ty.conf = max_in_conf;
-                        }
-                        if min_in_integ < out_ty.integ && !out_ty.is_draft {
-                            out_ty.integ = min_in_integ;
-                        }
+                        if max_in_conf > out_ty.conf { out_ty.conf = max_in_conf; }
+                        if min_in_integ < out_ty.integ && !out_ty.is_draft { out_ty.integ = min_in_integ; }
                     } else {
                         out_ty.integ = Integrity::Verified;
                     }
                     if any_input_fresh && !out_ty.is_fresh {
-                        // Track upstream freshness transitively unless explicitly re-bound
                         out_ty.is_fresh = true;
                     }
 
-                    // Cost accounting
                     track_base_cost += step.cost_cents;
                     if let Some(d) = using_seal_decl {
-                        if let SealKind::Model {
-                            budget_cents: Some(mb),
-                            ..
-                        } = &d.kind
-                        {
+                        if let SealKind::Model { budget_cents: Some(mb), .. } = &d.kind {
                             if step.cost_cents > *mb {
                                 errors.push(Diagnostic {
                                     code: "E703",
@@ -446,18 +637,17 @@ pub fn check(program: Program) -> Result<VerifiedProgram, Vec<Diagnostic>> {
                 }
 
                 Node::Park(park) => {
-                    // Validate actors exist and are Human or Critic seals
-                    let mut valid_signers = BTreeSet::new();
+                    let mut switch_actors = BTreeSet::new();
                     let mut is_human_park = false;
                     for a in &park.actors {
                         match seals.get(a) {
                             Some(d) => match &d.kind {
                                 SealKind::Human { .. } | SealKind::Pool { .. } => {
-                                    valid_signers.insert(a.clone());
+                                    switch_actors.insert(a.clone());
                                     is_human_park = true;
                                 }
                                 SealKind::Critic { .. } => {
-                                    valid_signers.insert(a.clone());
+                                    switch_actors.insert(a.clone());
                                 }
                                 _ => errors.push(Diagnostic {
                                     code: "E206",
@@ -478,18 +668,21 @@ pub fn check(program: Program) -> Result<VerifiedProgram, Vec<Diagnostic>> {
                         }
                     }
 
-                    // Also include escalation actors as possible signers
+                    let mut escalation_actors = BTreeSet::new();
                     for o in &park.outcomes {
                         match &o.action {
                             ParkAction::Escalate(esc) => {
-                                if matches!(seals.get(esc).map(|d| &d.kind), Some(SealKind::Human { .. })) {
-                                    valid_signers.insert(esc.clone());
+                                if matches!(
+                                    seals.get(esc).map(|d| &d.kind),
+                                    Some(SealKind::Human { .. } | SealKind::Pool { .. })
+                                ) {
+                                    escalation_actors.insert(esc.clone());
                                     is_human_park = true;
                                 } else {
                                     errors.push(Diagnostic {
                                         code: "E206",
                                         message: format!(
-                                            "switch `{}` escalates to `{esc}` which is not a `human(...)` seal",
+                                            "switch `{}` escalates to `{esc}` which is not a `human(...)` or `pool(...)` seal",
                                             park.name
                                         ),
                                         hint: None,
@@ -501,10 +694,7 @@ pub fn check(program: Program) -> Result<VerifiedProgram, Vec<Diagnostic>> {
                                 if !step_names.contains(target) {
                                     errors.push(Diagnostic {
                                         code: "E205",
-                                        message: format!(
-                                            "switch `{}` loops to unknown step `{target}`",
-                                            park.name
-                                        ),
+                                        message: format!("switch `{}` loops to unknown step `{target}`", park.name),
                                         hint: None,
                                         span: park.span,
                                     });
@@ -514,7 +704,6 @@ pub fn check(program: Program) -> Result<VerifiedProgram, Vec<Diagnostic>> {
                         }
                     }
 
-                    // Validate target_var exists & enforce Freshness staleness rule (E501)
                     let base_ty = match env.get(&park.target_var) {
                         Some(t) => {
                             if t.is_fresh && park.on_stale.is_none() {
@@ -524,7 +713,7 @@ pub fn check(program: Program) -> Result<VerifiedProgram, Vec<Diagnostic>> {
                                         "switch `{}` parks on `Fresh<{}>` (`{}`) without declaring `on_stale`",
                                         park.name, t.base, park.target_var
                                     ),
-                                    hint: Some("add `on_stale: merge_preserving_locks` or `on_stale: rerun` to handle multi-day data drift".into()),
+                                    hint: Some("add `on_stale: merge_preserving_locks` or `on_stale: rerun`".into()),
                                     span: park.span,
                                 });
                             }
@@ -533,10 +722,7 @@ pub fn check(program: Program) -> Result<VerifiedProgram, Vec<Diagnostic>> {
                         None => {
                             errors.push(Diagnostic {
                                 code: "E204",
-                                message: format!(
-                                    "switch `{}` targets unknown value `{}`",
-                                    park.name, park.target_var
-                                ),
+                                message: format!("switch `{}` targets unknown value `{}`", park.name, park.target_var),
                                 hint: None,
                                 span: park.span,
                             });
@@ -544,29 +730,54 @@ pub fn check(program: Program) -> Result<VerifiedProgram, Vec<Diagnostic>> {
                         }
                     };
 
-                    // Construct signed output ProofType
+                    // P1-2 FIX: Honest SignerProof construction!
+                    // - Single actor & no escalation -> `AllOf({actor})` (GUARANTEED that actor signed!)
+                    // - Multiple actors OR escalation target -> `OneOf(all_possible)` (disjunctive union:
+                    //   cannot satisfy a sink that only trusts ONE of them!)
+                    let mut all_possible = switch_actors.clone();
+                    all_possible.extend(escalation_actors);
+                    let computed_signers = if all_possible.len() == 1 {
+                        SignerProof::AllOf(all_possible.clone())
+                    } else {
+                        SignerProof::OneOf(all_possible.clone())
+                    };
+
                     let mut out_ty = park.output_type.clone().unwrap_or(base_ty);
-                    // Verify declared Signed<T, ...> signers don't claim actors not present on this switch!
-                    for declared in &out_ty.signed_by {
-                        if !valid_signers.contains(declared) {
+                    // Verify declared Signed<...> matches valid actors and does not inflate OneOf -> AllOf!
+                    if !out_ty.signers.is_empty() {
+                        for declared in out_ty.signers.actors() {
+                            if !all_possible.contains(&declared) {
+                                errors.push(Diagnostic {
+                                    code: "E302",
+                                    message: format!(
+                                        "switch `{}` declares `Signed<_, {declared}>` but `{declared}` is not an actor or escalation target",
+                                        park.name
+                                    ),
+                                    hint: None,
+                                    span: park.span,
+                                });
+                            }
+                        }
+                        if matches!(computed_signers, SignerProof::OneOf(_))
+                            && matches!(out_ty.signers, SignerProof::AllOf(_))
+                        {
                             errors.push(Diagnostic {
-                                code: "E302",
+                                code: "E304",
                                 message: format!(
-                                    "switch `{}` declares `Signed<_, {declared}>` but `{declared}` is not an actor or escalation target of this switch",
-                                    park.name
+                                    "switch `{}` has multiple possible signers ({}) so its output must be a union `Signed<_, {}>`, not guaranteed single/conjunctive `{}`",
+                                    park.name,
+                                    computed_signers.display_compact(),
+                                    computed_signers.display_compact(),
+                                    out_ty.signers.display_compact()
                                 ),
-                                hint: None,
+                                hint: Some("use `Signed<T, a | b>` or restrict `actor:` to the single required human".into()),
                                 span: park.span,
                             });
                         }
                     }
-                    out_ty.signed_by.extend(valid_signers);
+                    out_ty.signers = computed_signers;
                     out_ty.is_draft = false;
                     out_ty.integ = Integrity::Verified;
-                    // Human switch can declassify private -> workspace/public if declared
-                    if is_human_park && park.output_type.is_some() {
-                        // Keep explicit output confidentiality from declaration
-                    }
 
                     env.insert(park.name.clone(), out_ty.clone());
                     node_types.insert(format!("{}.{}", track.name, park.name), out_ty);
@@ -575,7 +786,6 @@ pub fn check(program: Program) -> Result<VerifiedProgram, Vec<Diagnostic>> {
             }
         }
 
-        // Static worst-case budget bound check (E704)
         let worst_track_cost =
             track_base_cost + loopable_cost.saturating_mul(track.max_rounds.saturating_sub(1) as u64);
         if worst_track_cost > track.budget_cents {
@@ -588,7 +798,7 @@ pub fn check(program: Program) -> Result<VerifiedProgram, Vec<Diagnostic>> {
                     track.max_rounds,
                     track.budget_cents as f64 / 100.0
                 ),
-                hint: Some("lower step costs, reduce `rounds`, or raise track `budget` (will require Passkey re-sign)".into()),
+                hint: Some("lower step costs, reduce `rounds`, or raise track `budget` (requires Passkey re-sign)".into()),
                 span: track.span,
             });
         }
@@ -600,6 +810,7 @@ pub fn check(program: Program) -> Result<VerifiedProgram, Vec<Diagnostic>> {
             program,
             worst_case_budget_cents,
             node_types,
+            used_host_catalog,
         })
     } else {
         Err(errors)

@@ -1,7 +1,9 @@
 # rail.contract.lock — Cryptographic Trust Contract (DO NOT EDIT BY HAND)
-digest=sha256:54cead43519e541c7c5b3db925c978012367d74fb81c8b9bfa494d6f440d4c1e
+digest=sha256:9ddee6deba2943c4bd08318228c3012117f61f2eb8662e683a8923a9e7e46578
 tracks=ship_branch
 human_gates=ship_branch.phone_signoff(owner)
+gate_quorums=ship_branch.phone_signoff:1
+gate_graduates=
 allow_domains=api.anthropic.com, crates.io, github.com, registry.npmjs.org
 rw_paths=/Users/craig/Developer/fourthplaces/dotwork
 forbid_paths=$HOME/.ssh, $HOME/Documents, $HOME/Library, /Volumes

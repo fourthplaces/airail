@@ -1,7 +1,9 @@
 # rail.contract.lock — Cryptographic Trust Contract (DO NOT EDIT BY HAND)
-digest=sha256:3a3ee2e98df7392ebb4611ba52d9e1c8e56ccb014490770b098090415bca2a0c
+digest=sha256:58c8a3f990f3da44f7b3c74405be6227e7a1f682a30b2874cf1fb47412436b82
 tracks=client_broadsheet
 human_gates=client_broadsheet.tim_curtain(tim|virtual_tim)
+gate_quorums=client_broadsheet.tim_curtain:1
+gate_graduates=client_broadsheet.tim_curtain:96/40
 allow_domains=
 rw_paths=
 forbid_paths=

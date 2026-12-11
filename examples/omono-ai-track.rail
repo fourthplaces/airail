@@ -1,0 +1,51 @@
+// AI-Authorable Track compiled strictly against host-owned `examples/omono.catalog.rail`.
+// Notice: the AI CANNOT declare services, override costs, mark steps non-mutating,
+// or reach `omono.publish_broadsheet` without `Signed<Board, tim>`!
+rail 1
+
+track client_broadsheet(client: ClientId, topic: Text, place: PlaceId)
+  version 1 · budget $0.75 · ttl 72h · rounds 3
+{
+  step gather: Fresh<Evidence> {
+    do: rootsignal.fetch_rollup(topic, place)
+    check { independent_voices >= 5 }
+  }
+
+  step draft: Draft<Board> {
+    do: dotwork.shotgun(gather)
+    using: generator
+    check { paperclip.verify_strict(draft) }
+    check { omono.structure_and_ask_freshness(draft) }
+    undo { dotwork.delete_preview(draft) }
+    on_check_fail => loop draft
+  }
+
+  switch qa_check: Signed<Board, qa_pool> {
+    actor: qa_pool
+    quorum: 1
+    on: draft
+    surface: "omono.source_split_pane"
+    on_stale: highlight_new_sources
+    when approve => pass
+    when flag_hallucination => loop draft
+    when timeout => unwind
+  }
+
+  switch tim_curtain: Signed<Board, tim> {
+    actor: tim
+    on: qa_check
+    surface: "paperclip.editable_broadsheet"
+    sms_text: "Broadsheet ready for Tim — tap to curate"
+    on_stale: merge_preserving_locks
+    graduate { match_pct: 96%, window: 40, veto_after: 30m, demote_streak: 2 }
+    when ship => pass
+    when revise => loop draft
+    when reject => unwind
+    when timeout => unwind
+  }
+
+  step publish {
+    do: omono.publish_broadsheet(client, tim_curtain)
+    undo { omono.unpublish_broadsheet(client) }
+  }
+}

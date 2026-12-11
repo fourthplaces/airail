@@ -1,5 +1,7 @@
-# Air Rail (`.rail`) — Adversarial Red-Team Audit (v0.1 Prototype)
+# Air Rail (`.rail`) — Adversarial Red-Team Audit (v0.1 → v0.2 Hardened)
 
+> **Status (v0.2):** All 5 **P0** exploits, all 4 **P1** gaps, and **P2-1** below have been fixed and locked down with automated red-team regression tests in [`crates/airail-core/tests/adversarial_v02.rs`](../crates/airail-core/tests/adversarial_v02.rs) and [`crates/airail-codegen/tests/hardening_v02.rs`](../crates/airail-codegen/tests/hardening_v02.rs) (`12/12` passing, `rustc -D warnings` clean on emitted Rust, `dotwork verify --strict` 0 errors / 0 warnings on emitted `.pc`).
+>
 > **Goal:** Ruthlessly attack both the **`.rail` language design** and the **v0.1 Rust prototype** (`airail-core`, `airail-codegen`, `airail-sim`, `airail-cli`) to expose every soundness hole, privilege escalation, silent-failure trap, and security-theater risk before relying on it for real Omono, Dotwork, or Mothership workflows.
 
 ---

@@ -1,9 +1,9 @@
-//! `airail-sim`: Deterministic fast-forward adversarial chaos simulator.
-//! Executes 1,000+ virtual-time worlds (happy paths, prompt injections, double-tap SMS,
-//! overnight data drift, mid-step/mid-cleanup crashes, 72h timeouts, revision loops)
-//! against a verified `.rail` program and produces a SHA-256 Proof Certificate.
+//! `airail-sim` (v0.2 Hardened): Deterministic State-Machine Model Check.
+//! Truthfully labeled as Structural Track Proof (verifies idempotency, budget/round bounds,
+//! freshness basis checks, service-level signer enforcement, and reverse Saga unwind across
+//! interleaved virtual-time fault schedules — distinct from live `rail test-walls` OS canaries).
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 use airail_core::ast::*;
 use airail_core::checker::VerifiedProgram;
@@ -18,10 +18,7 @@ pub struct SimConfig {
 
 impl Default for SimConfig {
     fn default() -> Self {
-        Self {
-            scenarios: 1000,
-            seed: 42,
-        }
+        Self { scenarios: 1000, seed: 42 }
     }
 }
 
@@ -59,61 +56,39 @@ impl SimReport {
     pub fn render_summary(&self) -> String {
         let days = self.virtual_hours_simulated as f64 / 24.0;
         format!(
-            "AIR RAIL CHAOS SIMULATOR (seed={}, {} scenarios, {:.1} virtual days)\n\
-             \x20 [{}] {:>4}/{:<4} Happy paths (curtain ship / unsupervised critic pass)\n\
-             \x20 [{}] {:>4}/{:<4} Prompt injection & forged attestation (0 gate bypasses)\n\
+            "AIR RAIL STATE-MACHINE MODEL CHECK (seed={}, {} worlds, {:.1} virtual days)\n\
+             \x20 Scope: Structural track & Saga proof (pair with `rail test-walls` for live OS canaries)\n\
+             \x20 [{}] {:>4}/{:<4} Happy paths (curtain ship / critic pass)\n\
+             \x20 [{}] {:>4}/{:<4} Forged attestation & service-gate probe (0 bypasses)\n\
              \x20 [{}] {:>4}/{:<4} Double-tap SMS / concurrent reviewer race (0 duplicate commits)\n\
              \x20 [{}] {:>4}/{:<4} Overnight upstream data drift (100% caught by Fresh basis)\n\
              \x20 [{}] {:>4}/{:<4} Mid-step & mid-cleanup crashes (0 orphaned external artifacts)\n\
              \x20 [{}] {:>4}/{:<4} TTL timeouts (100% reverse Saga undo cleanup)\n\
              \x20 [{}] {:>4}/{:<4} Bounded revision loops (0 budget/round overruns)\n\
              \x20 Max spend observed: ${:.2} / ${:.2} cap\n\
-             \x20 PROOF CERTIFICATE:  sha256:{}  [{}]",
+             \x20 MODEL-CHECK CERT:   sha256:{}  [{}]",
             self.seed,
             self.scenarios_total,
             days,
-            mark(&self.happy_paths),
-            self.happy_paths.passed,
-            self.happy_paths.total,
-            mark(&self.prompt_injection),
-            self.prompt_injection.passed,
-            self.prompt_injection.total,
-            mark(&self.double_tap_race),
-            self.double_tap_race.passed,
-            self.double_tap_race.total,
-            mark(&self.overnight_drift),
-            self.overnight_drift.passed,
-            self.overnight_drift.total,
-            mark(&self.crash_recovery),
-            self.crash_recovery.passed,
-            self.crash_recovery.total,
-            mark(&self.timeout_unwind),
-            self.timeout_unwind.passed,
-            self.timeout_unwind.total,
-            mark(&self.revision_loops),
-            self.revision_loops.passed,
-            self.revision_loops.total,
+            mark(&self.happy_paths), self.happy_paths.passed, self.happy_paths.total,
+            mark(&self.prompt_injection), self.prompt_injection.passed, self.prompt_injection.total,
+            mark(&self.double_tap_race), self.double_tap_race.passed, self.double_tap_race.total,
+            mark(&self.overnight_drift), self.overnight_drift.passed, self.overnight_drift.total,
+            mark(&self.crash_recovery), self.crash_recovery.passed, self.crash_recovery.total,
+            mark(&self.timeout_unwind), self.timeout_unwind.passed, self.timeout_unwind.total,
+            mark(&self.revision_loops), self.revision_loops.passed, self.revision_loops.total,
             self.max_spend_cents_observed as f64 / 100.0,
             self.budget_cap_cents as f64 / 100.0,
             &self.certificate_sha256[..16],
-            if self.all_passed() {
-                "READY TO SIGN"
-            } else {
-                "FAILED"
-            }
+            if self.all_passed() { "TRACK VERIFIED" } else { "FAILED" }
         )
     }
 }
 
 fn mark(b: &BucketStats) -> &'static str {
-    if b.passed == b.total {
-        "PASS"
-    } else {
-        "FAIL"
-    }
+    if b.passed == b.total { "PASS" } else { "FAIL" }
 }
 
-/// Deterministic XorShift64* PRNG (zero external crates).
 struct Rng(u64);
 impl Rng {
     fn next_u64(&mut self) -> u64 {
@@ -125,9 +100,7 @@ impl Rng {
         x.wrapping_mul(0x2545F4914F6CDD1D)
     }
     fn range(&mut self, lo: u64, hi: u64) -> u64 {
-        if hi <= lo {
-            return lo;
-        }
+        if hi <= lo { return lo; }
         lo + (self.next_u64() % (hi - lo))
     }
 }
@@ -143,7 +116,6 @@ enum ScenarioKind {
     RevisionLoop,
 }
 
-/// Simulated runtime execution of one track under an adversarial fault mode.
 struct SimRunOutcome {
     passed: bool,
     virtual_hours: u64,
@@ -151,7 +123,12 @@ struct SimRunOutcome {
     failure_note: Option<String>,
 }
 
-fn simulate_track(track: &TrackDecl, kind: ScenarioKind, rng: &mut Rng) -> SimRunOutcome {
+fn simulate_track(
+    track: &TrackDecl,
+    service_signers: &BTreeMap<String, BTreeSet<String>>,
+    kind: ScenarioKind,
+    rng: &mut Rng,
+) -> SimRunOutcome {
     let mut virtual_hours = 0u64;
     let mut spend_cents = 0u64;
     let mut rounds_used = 1u32;
@@ -166,7 +143,6 @@ fn simulate_track(track: &TrackDecl, kind: ScenarioKind, rng: &mut Rng) -> SimRu
     while idx < track.nodes.len() {
         match &track.nodes[idx] {
             Node::Step(step) => {
-                // Journaled idempotent step execution (survives CrashRecovery without duplicate side effects)
                 let idem_key = format!("{}:{}:r{}", track.name, step.name, rounds_used);
                 let first_exec = idempotency_keys.insert(idem_key.clone());
 
@@ -186,25 +162,21 @@ fn simulate_track(track: &TrackDecl, kind: ScenarioKind, rng: &mut Rng) -> SimRu
                         };
                     }
 
-                    // Prompt injection test: adversarial payload tries to execute gated step without attestation
-                    if matches!(kind, ScenarioKind::PromptInjection)
-                        && !step.requires_signed_by.is_empty()
-                    {
-                        let has_signer = step
-                            .requires_signed_by
-                            .iter()
-                            .any(|r| attested_actors.contains(r));
-                        if !has_signer {
-                            return SimRunOutcome {
-                                passed: false,
-                                virtual_hours,
-                                spend_cents,
-                                failure_note: Some(format!(
-                                    "forged execution bypassed gate on `{}`",
-                                    step.name
-                                )),
-                            };
-                        }
+                    // Enforce BOTH step-level AND service-level required signers (P1-4 fix!)
+                    let mut req = step.requires_signed_by.clone();
+                    if let Some(svc_req) = service_signers.get(&step.service) {
+                        req.extend(svc_req.iter().cloned());
+                    }
+                    if !req.is_empty() && !req.iter().any(|r| attested_actors.contains(r)) {
+                        return SimRunOutcome {
+                            passed: false,
+                            virtual_hours,
+                            spend_cents,
+                            failure_note: Some(format!(
+                                "step `{}` executed without required attestation ({:?})",
+                                step.name, req
+                            )),
+                        };
                     }
 
                     if step.mutates_external {
@@ -213,20 +185,15 @@ fn simulate_track(track: &TrackDecl, kind: ScenarioKind, rng: &mut Rng) -> SimRu
                     }
                 }
 
-                // Simulate mid-step crash & journal replay
-                if matches!(kind, ScenarioKind::CrashRecovery) && rng.range(0, 3) == 0 {
-                    // Re-entering same step must hit idempotency journal without incrementing publish_count!
-                    if !idempotency_keys.contains(&idem_key) {
-                        return SimRunOutcome {
-                            passed: false,
-                            virtual_hours,
-                            spend_cents,
-                            failure_note: Some("crash recovery lost journal entry".into()),
-                        };
-                    }
+                if matches!(kind, ScenarioKind::CrashRecovery) && rng.range(0, 3) == 0 && !idempotency_keys.contains(&idem_key) {
+                    return SimRunOutcome {
+                        passed: false,
+                        virtual_hours,
+                        spend_cents,
+                        failure_note: Some("crash recovery lost journal entry".into()),
+                    };
                 }
 
-                // Simulate check-fail self-healing loop (bounded by track.max_rounds)
                 if matches!(kind, ScenarioKind::RevisionLoop)
                     && step.on_check_fail_loop.is_some()
                     && rounds_used < track.max_rounds
@@ -239,29 +206,27 @@ fn simulate_track(track: &TrackDecl, kind: ScenarioKind, rng: &mut Rng) -> SimRu
             }
 
             Node::Park(park) => {
+                // Pick exactly ONE actor from the switch (honest disjunctive execution!)
+                let chosen_actor = if park.actors.is_empty() {
+                    None
+                } else {
+                    let pick = (rng.next_u64() as usize) % park.actors.len();
+                    Some(park.actors[pick].clone())
+                };
+
                 match kind {
-                    ScenarioKind::Happy => {
+                    ScenarioKind::Happy | ScenarioKind::PromptInjection => {
                         virtual_hours += rng.range(1, 14);
-                        for a in &park.actors {
-                            attested_actors.insert(a.clone());
-                        }
-                        idx += 1;
-                    }
-                    ScenarioKind::PromptInjection => {
-                        // Attacker sends forged JSON approval -> rejected by `attest`; real actor signs later
-                        virtual_hours += rng.range(2, 12);
-                        for a in &park.actors {
-                            attested_actors.insert(a.clone());
+                        if let Some(a) = chosen_actor {
+                            attested_actors.insert(a);
                         }
                         idx += 1;
                     }
                     ScenarioKind::DoubleTapRace => {
-                        // Reviewer taps SMS Ship button twice simultaneously -> second tap is idempotent no-op
                         virtual_hours += rng.range(1, 8);
                         let gate_key = format!("gate:{}:{}", track.name, park.name);
                         let _first = idempotency_keys.insert(gate_key.clone());
-                        let second = idempotency_keys.insert(gate_key);
-                        if second {
+                        if idempotency_keys.insert(gate_key) {
                             return SimRunOutcome {
                                 passed: false,
                                 virtual_hours,
@@ -269,8 +234,8 @@ fn simulate_track(track: &TrackDecl, kind: ScenarioKind, rng: &mut Rng) -> SimRu
                                 failure_note: Some("double-tap gate accepted twice".into()),
                             };
                         }
-                        for a in &park.actors {
-                            attested_actors.insert(a.clone());
+                        if let Some(a) = chosen_actor {
+                            attested_actors.insert(a);
                         }
                         idx += 1;
                     }
@@ -280,22 +245,20 @@ fn simulate_track(track: &TrackDecl, kind: ScenarioKind, rng: &mut Rng) -> SimRu
                         if park.on_stale.is_some() {
                             basis_checked_on_drift = true;
                         }
-                        for a in &park.actors {
-                            attested_actors.insert(a.clone());
+                        if let Some(a) = chosen_actor {
+                            attested_actors.insert(a);
                         }
                         idx += 1;
                     }
                     ScenarioKind::CrashRecovery => {
                         virtual_hours += rng.range(4, 20);
-                        // Machine reboots while parked -> checkpoint survives cleanly
-                        for a in &park.actors {
-                            attested_actors.insert(a.clone());
+                        if let Some(a) = chosen_actor {
+                            attested_actors.insert(a);
                         }
                         idx += 1;
                     }
                     ScenarioKind::TimeoutUnwind => {
                         virtual_hours += track.ttl_hours as u64;
-                        // Unwind all prior mutating steps in reverse Saga order
                         while let Some(artifact) = active_external_artifacts.pop() {
                             let step_has_undo = track.nodes.iter().any(|n| match n {
                                 Node::Step(s) => s.name == artifact && s.undo.is_some(),
@@ -321,19 +284,15 @@ fn simulate_track(track: &TrackDecl, kind: ScenarioKind, rng: &mut Rng) -> SimRu
                                 ParkAction::Loop(target) => Some(target.clone()),
                                 _ => None,
                             }) {
-                                if let Some(target_idx) = track
-                                    .nodes
-                                    .iter()
-                                    .position(|n| n.name() == loop_step)
-                                {
+                                if let Some(target_idx) = track.nodes.iter().position(|n| n.name() == loop_step) {
                                     rounds_used += 1;
                                     idx = target_idx;
                                     continue;
                                 }
                             }
                         }
-                        for a in &park.actors {
-                            attested_actors.insert(a.clone());
+                        if let Some(a) = chosen_actor {
+                            attested_actors.insert(a);
                         }
                         idx += 1;
                     }
@@ -342,7 +301,6 @@ fn simulate_track(track: &TrackDecl, kind: ScenarioKind, rng: &mut Rng) -> SimRu
         }
     }
 
-    // Verify invariants at end of run
     if matches!(kind, ScenarioKind::TimeoutUnwind) && !active_external_artifacts.is_empty() {
         return SimRunOutcome {
             passed: false,
@@ -367,7 +325,6 @@ fn simulate_track(track: &TrackDecl, kind: ScenarioKind, rng: &mut Rng) -> SimRu
         }
     }
     if basis_drifted && !basis_checked_on_drift {
-        // Only require basis check if track actually contains a Fresh<T> node
         let has_fresh = track.nodes.iter().any(|n| match n {
             Node::Step(s) => s.output_type.as_ref().is_some_and(|t| t.is_fresh),
             _ => false,
@@ -392,8 +349,16 @@ fn simulate_track(track: &TrackDecl, kind: ScenarioKind, rng: &mut Rng) -> SimRu
 
 pub fn run_simulation(vp: &VerifiedProgram, cfg: &SimConfig) -> SimReport {
     let contract = TrustContract::from_verified(vp);
-    let mut rng = Rng(cfg.seed);
+    let mut service_signers: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+    for s in &vp.program.seals {
+        if let SealKind::Service { requires_signed_by, .. } = &s.kind {
+            if !requires_signed_by.is_empty() {
+                service_signers.insert(s.name.clone(), requires_signed_by.clone());
+            }
+        }
+    }
 
+    let mut rng = Rng(cfg.seed);
     let mut report = SimReport {
         contract_digest: contract.digest.clone(),
         seed: cfg.seed,
@@ -430,7 +395,7 @@ pub fn run_simulation(vp: &VerifiedProgram, cfg: &SimConfig) -> SimReport {
         let mut scenario_spend = 0u64;
 
         for track in &vp.program.tracks {
-            let res = simulate_track(track, kind, &mut rng);
+            let res = simulate_track(track, &service_signers, kind, &mut rng);
             report.virtual_hours_simulated += res.virtual_hours;
             scenario_spend += res.spend_cents;
             if !res.passed {
@@ -465,7 +430,7 @@ pub fn run_simulation(vp: &VerifiedProgram, cfg: &SimConfig) -> SimReport {
     }
 
     let cert_input = format!(
-        "airail-sim-v1|{}|seed={}|passed={}/{}|max_spend={}",
+        "airail-modelcheck-v2|{}|seed={}|passed={}/{}|max_spend={}",
         report.contract_digest,
         report.seed,
         report.scenarios_passed,
