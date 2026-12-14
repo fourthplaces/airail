@@ -311,6 +311,20 @@ impl AirailHost {
             .unwrap_or_default()
     }
 
+    pub fn session_denied_domains(&self) -> Vec<String> {
+        self.proxy
+            .as_ref()
+            .map(|p| p.session_denied_domains())
+            .unwrap_or_default()
+    }
+
+    pub fn clear_session_denied_domain(&self, host: &str) -> bool {
+        self.proxy
+            .as_ref()
+            .map(|p| p.clear_session_denied_domain(host))
+            .unwrap_or(false)
+    }
+
     pub fn audit_summary(&self) -> AuditSummary {
         self.ledger.summary_struct()
     }

@@ -49,6 +49,7 @@ pub enum DomainDecision {
     AllowOnce,
     AllowSession,
     Deny,
+    DenySession,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -158,6 +159,8 @@ struct ProxyState {
     allow_domains: Vec<String>,
     /// Dynamically approved domains for the current session (strictly public hosts; never SSRF/private).
     session_allow_domains: RwLock<BTreeSet<String>>,
+    /// Dynamically denied domains for the current session (suppresses repeat prompts until unblocked).
+    session_deny_domains: RwLock<BTreeSet<String>>,
     hold_mode: DomainHoldMode,
     /// Optional push callback for outer desktop hosts (e.g., Mothership modal — 0ms polling!).
     on_hold_cb: RwLock<Option<DomainHoldCallback>>,
@@ -233,6 +236,7 @@ impl EgressProxyHandle {
             manifest,
             allow_domains,
             session_allow_domains: RwLock::new(BTreeSet::new()),
+            session_deny_domains: RwLock::new(BTreeSet::new()),
             hold_mode,
             on_hold_cb: RwLock::new(None),
             pending_holds: Mutex::new(BTreeMap::new()),
@@ -315,6 +319,28 @@ impl EgressProxyHandle {
             .read()
             .map(|g| g.iter().cloned().collect())
             .unwrap_or_default()
+    }
+
+    /// Returns all currently active session-denied domains.
+    pub fn session_denied_domains(&self) -> Vec<String> {
+        self.state
+            .session_deny_domains
+            .read()
+            .map(|g| g.iter().cloned().collect())
+            .unwrap_or_default()
+    }
+
+    /// Removes a domain from the live session denylist so future connections prompt again.
+    pub fn clear_session_denied_domain(&self, host: &str) -> bool {
+        let normalized = host.trim().to_ascii_lowercase();
+        if normalized.is_empty() {
+            return false;
+        }
+        self.state
+            .session_deny_domains
+            .write()
+            .map(|mut g| g.remove(&normalized))
+            .unwrap_or(false)
     }
 
     /// Authenticated `http://airail:<session-token>@127.0.0.1:<port>` URL for child `HTTPS_PROXY`.
@@ -521,6 +547,16 @@ fn resolve_hold_in_state(
         if decision == DomainDecision::AllowSession {
             if let Ok(mut dyn_set) = state.session_allow_domains.write() {
                 dyn_set.insert(info.host.clone());
+            }
+            if let Ok(mut deny_set) = state.session_deny_domains.write() {
+                deny_set.remove(&info.host);
+            }
+        } else if decision == DomainDecision::DenySession {
+            if let Ok(mut deny_set) = state.session_deny_domains.write() {
+                deny_set.insert(info.host.clone());
+            }
+            if let Ok(mut allow_set) = state.session_allow_domains.write() {
+                allow_set.remove(&info.host);
             }
         }
         info
@@ -821,12 +857,34 @@ fn handle_connect(mut client: TcpStream, target: &str, headers_str: &str, state:
         }
     };
 
-    // 2. Check static + dynamic session allowlist; if unlisted, optionally pause for live user approval
+    // 2. Check static + dynamic session allowlist / denylist; if unlisted, optionally pause for live user approval
     let already_allowed = domain_matches_allowlist(&normalized_host, &state.allow_domains)
         || state
             .session_allow_domains
             .read()
             .is_ok_and(|g| g.contains(&normalized_host));
+
+    let already_denied = !already_allowed
+        && state
+            .session_deny_domains
+            .read()
+            .is_ok_and(|g| g.contains(&normalized_host));
+
+    if already_denied {
+        let reason = format!("domain `{normalized_host}` was denied for this session");
+        let _ = state.ledger.record(
+            "blocked_domain_session",
+            "CONNECT",
+            &normalized_host,
+            ":443",
+            "BLOCKED",
+            0,
+            None,
+            &reason,
+        );
+        send_http_err(&mut client, "403 Forbidden", &format!("AIRAIL BLOCKED: {reason}"));
+        return;
+    }
 
     let effective_allowlist: Vec<String> = if already_allowed {
         vec![normalized_host.clone()]
@@ -857,6 +915,21 @@ fn handle_connect(mut client: TcpStream, target: &str, headers_str: &str, state:
                     "user added domain to live session allowlist",
                 );
                 vec![normalized_host.clone()]
+            }
+            DomainDecision::DenySession => {
+                let reason = format!("domain `{normalized_host}` was denied for this session");
+                let _ = state.ledger.record(
+                    "domain_denied_session",
+                    "CONNECT",
+                    &normalized_host,
+                    ":443",
+                    "BLOCKED",
+                    0,
+                    None,
+                    &reason,
+                );
+                send_http_err(&mut client, "403 Forbidden", &format!("AIRAIL BLOCKED: {reason}"));
+                return;
             }
             DomainDecision::Deny => {
                 let reason = format!("domain `{normalized_host}` is NOT in allowlist (denied or timed out)");
@@ -1393,6 +1466,85 @@ allow_domains = ["api.github.com"]
         proxy.shutdown();
         let (count, _) = verify_audit_chain(&audit_path).unwrap();
         assert!(count >= 3);
+        let _ = fs::remove_file(&audit_path);
+    }
+
+    #[test]
+    fn deny_session_suppresses_repeat_holds_and_unblocks_cleanly() {
+        let toml = r#"
+version = 1
+workflow = "deny-session-test"
+
+[fence]
+fail_closed = true
+rw_paths = ["./workspace"]
+allow_domains = ["api.anthropic.com"]
+"#;
+        let manifest = TrustManifest::from_toml(toml).unwrap();
+        let audit_path = std::env::temp_dir().join(format!(
+            "airail-deny-session-{}.jsonl",
+            std::process::id()
+        ));
+        let _ = fs::remove_file(&audit_path);
+        let ledger = Arc::new(AuditLedger::open("deny-session-test", audit_path.clone()).unwrap());
+        let proxy = EgressProxyHandle::start_with_mode(
+            manifest,
+            BTreeMap::new(),
+            ledger,
+            DomainHoldMode::HoldForControlApi {
+                timeout: Duration::from_secs(5),
+            },
+        )
+        .unwrap();
+
+        let addr = proxy.addr();
+        let basic_auth = base64_encode(format!("airail:{}", proxy.session_token_raw).as_bytes());
+        let req = format!(
+            "CONNECT telemetry.example.invalid:443 HTTP/1.1\r\nHost: telemetry.example.invalid:443\r\nProxy-Authorization: Basic {basic_auth}\r\n\r\n"
+        );
+
+        let req_clone = req.clone();
+        let t1 = thread::spawn(move || {
+            let mut s = TcpStream::connect(addr).unwrap();
+            s.write_all(req_clone.as_bytes()).unwrap();
+            let mut resp = String::new();
+            let _ = s.read_to_string(&mut resp);
+            resp
+        });
+
+        let mut hold_id = None;
+        for _ in 0..50 {
+            if let Some(h) = proxy.list_pending_holds().first() {
+                hold_id = Some(h.id.clone());
+                break;
+            }
+            thread::sleep(Duration::from_millis(20));
+        }
+        let hold_id = hold_id.expect("expected initial hold");
+        proxy
+            .decide_hold(&hold_id, DomainDecision::DenySession)
+            .expect("deny_session should succeed");
+
+        let resp1 = t1.join().unwrap();
+        assert!(resp1.starts_with("HTTP/1.1 403"), "expected 403, got: {resp1}");
+        assert!(proxy
+            .session_denied_domains()
+            .contains(&"telemetry.example.invalid".to_string()));
+
+        // Repeat request must fail immediately with 403 and create ZERO pending holds.
+        let mut s2 = TcpStream::connect(addr).unwrap();
+        s2.write_all(req.as_bytes()).unwrap();
+        let mut resp2 = String::new();
+        let _ = s2.read_to_string(&mut resp2);
+        assert!(resp2.starts_with("HTTP/1.1 403"), "repeat should fail closed immediately: {resp2}");
+        assert!(proxy.list_pending_holds().is_empty(), "repeat must not re-prompt");
+
+        // Unblocking clears the session denylist cleanly.
+        assert!(proxy.clear_session_denied_domain("telemetry.example.invalid"));
+        assert!(!proxy.clear_session_denied_domain("telemetry.example.invalid"));
+        assert!(proxy.session_denied_domains().is_empty());
+
+        proxy.shutdown();
         let _ = fs::remove_file(&audit_path);
     }
 }
