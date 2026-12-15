@@ -36,8 +36,12 @@ const MAX_UPSTREAM_RESPONSE_BYTES: usize = 32 * 1024 * 1024;
 pub enum DomainHoldMode {
     /// Fail immediately with 403 on unlisted domains (default for headless/CI/canaries).
     DenyImmediate,
+    /// Allow any public HTTPS domain through the SSRF-checked, DNS-pinned, audit-logged proxy
+    /// without per-domain popups. Private/LAN/metadata IPs, non-443 ports, plaintext HTTP,
+    /// explicit session denies, blind-key route bypasses, and local-only cages stay hard-blocked.
+    AllowPublicHttps,
     /// Pause the live connection and wait for an outer trusted host decision via
-    /// `/__airail_control/holds` + `/__airail_control/decide` (for Mothership inline chat UI).
+    /// `/__airail_control/holds` + `/__airail_control/decide` (opt-in strict allowlist mode).
     HoldForControlApi { timeout: Duration },
     /// Pause and prompt the user directly via a native macOS dialog from the outer `airail` process.
     NativeMacOsPrompt { timeout: Duration },
@@ -668,6 +672,7 @@ fn prompt_macos_domain_dialog(_workflow: &str, _host: &str) -> DomainDecision {
 fn await_dynamic_domain_decision(state: &Arc<ProxyState>, host: &str, port: u16) -> DomainDecision {
     let timeout = match state.hold_mode {
         DomainHoldMode::DenyImmediate => return DomainDecision::Deny,
+        DomainHoldMode::AllowPublicHttps => return DomainDecision::AllowOnce,
         DomainHoldMode::HoldForControlApi { timeout } => timeout,
         DomainHoldMode::NativeMacOsPrompt { timeout } => timeout,
     };
@@ -857,18 +862,22 @@ fn handle_connect(mut client: TcpStream, target: &str, headers_str: &str, state:
         }
     };
 
-    // 2. Check static + dynamic session allowlist / denylist; if unlisted, optionally pause for live user approval
-    let already_allowed = domain_matches_allowlist(&normalized_host, &state.allow_domains)
+    // 2. Check static + dynamic session allowlist / denylist; in `AllowPublicHttps`, any public
+    //    domain (not explicitly session-denied) proceeds straight to DNS-pinned SSRF verification.
+    let explicitly_allowed = domain_matches_allowlist(&normalized_host, &state.allow_domains)
         || state
             .session_allow_domains
             .read()
             .is_ok_and(|g| g.contains(&normalized_host));
 
-    let already_denied = !already_allowed
+    let already_denied = !explicitly_allowed
         && state
             .session_deny_domains
             .read()
             .is_ok_and(|g| g.contains(&normalized_host));
+
+    let already_allowed =
+        explicitly_allowed || (!already_denied && matches!(state.hold_mode, DomainHoldMode::AllowPublicHttps));
 
     if already_denied {
         let reason = format!("domain `{normalized_host}` was denied for this session");
@@ -1543,6 +1552,81 @@ allow_domains = ["api.anthropic.com"]
         assert!(proxy.clear_session_denied_domain("telemetry.example.invalid"));
         assert!(!proxy.clear_session_denied_domain("telemetry.example.invalid"));
         assert!(proxy.session_denied_domains().is_empty());
+
+        proxy.shutdown();
+        let _ = fs::remove_file(&audit_path);
+    }
+
+    #[test]
+    fn allow_public_https_skips_holds_and_keeps_ssrf_and_port_walls_hard() {
+        let toml = r#"
+version = 1
+workflow = "public-https-test"
+max_budget_micro_usd = 1000000
+operator_pubkeys = ["ed25519:0000000000000000000000000000000000000000000000000000000000000000"]
+
+[fence]
+fail_closed = true
+allow_domains = ["api.anthropic.com"]
+"#;
+        let manifest = TrustManifest::from_toml(toml).unwrap();
+        let audit_path = std::env::temp_dir().join(format!(
+            "airail-public-https-{}.jsonl",
+            std::process::id()
+        ));
+        let _ = fs::remove_file(&audit_path);
+        let ledger = Arc::new(AuditLedger::open("public-https-test", audit_path.clone()).unwrap());
+        let proxy = EgressProxyHandle::start_with_mode(
+            manifest,
+            BTreeMap::new(),
+            ledger,
+            DomainHoldMode::AllowPublicHttps,
+        )
+        .unwrap();
+
+        let addr = proxy.addr();
+        let basic_auth = base64_encode(format!("airail:{}", proxy.session_token_raw).as_bytes());
+
+        // 1. SSRF / cloud metadata / localhost still fail immediately with 403 and zero holds.
+        for bad in ["169.254.169.254:443", "127.0.0.1:443", "localhost:443", "api.internal:443"] {
+            let mut s = TcpStream::connect(addr).unwrap();
+            let req = format!(
+                "CONNECT {bad} HTTP/1.1\r\nHost: {bad}\r\nProxy-Authorization: Basic {basic_auth}\r\n\r\n"
+            );
+            s.write_all(req.as_bytes()).unwrap();
+            let mut resp = String::new();
+            let _ = s.read_to_string(&mut resp);
+            assert!(resp.starts_with("HTTP/1.1 403"), "{bad} must be blocked: {resp}");
+            assert!(resp.contains("SSRF blocked"), "{bad} must report SSRF block: {resp}");
+        }
+
+        // 2. Non-443 ports still fail immediately with 403.
+        {
+            let mut s = TcpStream::connect(addr).unwrap();
+            let req = format!(
+                "CONNECT docs.rs:8080 HTTP/1.1\r\nHost: docs.rs:8080\r\nProxy-Authorization: Basic {basic_auth}\r\n\r\n"
+            );
+            s.write_all(req.as_bytes()).unwrap();
+            let mut resp = String::new();
+            let _ = s.read_to_string(&mut resp);
+            assert!(resp.starts_with("HTTP/1.1 403"), "non-443 must be blocked: {resp}");
+        }
+
+        // 3. Unlisted public hostname NEVER creates a pending hold (fails DNS on .invalid directly, never prompts).
+        {
+            let mut s = TcpStream::connect(addr).unwrap();
+            let req = format!(
+                "CONNECT unlisted-docs.example.invalid:443 HTTP/1.1\r\nHost: unlisted-docs.example.invalid:443\r\nProxy-Authorization: Basic {basic_auth}\r\n\r\n"
+            );
+            s.write_all(req.as_bytes()).unwrap();
+            let mut resp = String::new();
+            let _ = s.read_to_string(&mut resp);
+            assert!(proxy.list_pending_holds().is_empty(), "AllowPublicHttps must never create domain holds");
+            assert!(
+                !resp.contains("NOT in allowlist"),
+                "AllowPublicHttps must not reject on static allowlist: {resp}"
+            );
+        }
 
         proxy.shutdown();
         let _ = fs::remove_file(&audit_path);

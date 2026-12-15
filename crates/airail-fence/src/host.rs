@@ -6,6 +6,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::Arc;
+#[cfg(test)]
 use std::time::Duration;
 
 use airail_gate::{
@@ -164,9 +165,7 @@ impl AirailHost {
             &lp,
             &[kp.pubkey()],
             audit_path,
-            DomainHoldMode::HoldForControlApi {
-                timeout: Duration::from_secs(60),
-            },
+            DomainHoldMode::AllowPublicHttps,
         )
     }
 
