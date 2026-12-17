@@ -564,7 +564,7 @@ impl Parser {
                     });
                 } else if self.is_ident("on") {
                     let ispan = self.bump().span;
-                    let (port, signal) = self.parse_port_signal(ispan)?;
+                    let signal = self.parse_mount_signal(ispan)?;
                     self.expect_tok(TokKind::Arrow)?;
                     let call = self.parse_fact_call()?;
                     let always_enabled = if self.is_ident("always_enabled") {
@@ -574,7 +574,6 @@ impl Parser {
                         false
                     };
                     items.push(MountItem::Signal {
-                        port,
                         signal,
                         call,
                         always_enabled,
@@ -584,7 +583,7 @@ impl Parser {
                     let (other, ospan) = self.expect_ident()?;
                     if matches!(other.as_str(), "variant" | "slot" | "surface" | "list" | "input") {
                         return Err(format!(
-                            "{}:{}: `{other}` is a UI-specific keyword removed from `.rail`; use platform-agnostic `port <- path`, `each port <- path (key: id) as Target`, or `on port.signal -> fact`",
+                            "{}:{}: `{other}` is a UI-specific keyword removed from `.rail`; use platform-agnostic `port <- path`, `each port <- path (key: id) as Target`, or `on signal -> fact`",
                             ospan.line, ospan.col
                         ));
                     }
@@ -614,7 +613,7 @@ impl Parser {
                 block.bindings.push(ItemBinding { port, from, span: ispan });
             } else if self.is_ident("on") {
                 let ispan = self.bump().span;
-                let (port, signal) = self.parse_port_signal(ispan)?;
+                let signal = self.parse_mount_signal(ispan)?;
                 self.expect_tok(TokKind::Arrow)?;
                 let call = self.parse_fact_call()?;
                 let always_enabled = if self.is_ident("always_enabled") {
@@ -624,7 +623,6 @@ impl Parser {
                     false
                 };
                 block.signals.push(ItemSignal {
-                    port,
                     signal,
                     call,
                     always_enabled,
@@ -639,7 +637,7 @@ impl Parser {
             } else {
                 let tok = self.peek();
                 return Err(format!(
-                    "{}:{}: only `port <- item.field` and `on port.signal -> fact(...)` are allowed inside an `each` item block, got {:?}",
+                    "{}:{}: only `port <- item.field` and `on signal -> fact(...)` are allowed inside an `each` item block, got {:?}",
                     tok.span.line, tok.span.col, tok.kind
                 ));
             }
@@ -649,19 +647,15 @@ impl Parser {
         Ok(block)
     }
 
-    fn parse_port_signal(&mut self, span: Span) -> Result<(String, String), String> {
+    fn parse_mount_signal(&mut self, span: Span) -> Result<String, String> {
         let full = self.parse_path_string()?;
-        let Some((port, signal)) = full.split_once('.') else {
-            // 1-segment encapsulated component signal: `on <signal> -> <fact>(...)`
-            return Ok((String::new(), full));
-        };
-        if signal.contains('.') {
+        if full.contains('.') {
             return Err(format!(
-                "{}:{}: expected `<signal>` or `<port>.<signal>`, got '{full}'",
+                "{}:{}: `on {full}` reaches into component internals; `.rail` mounts require encapsulated 1-segment `on <signal> -> <fact>` declared via `signal` on the component",
                 span.line, span.col
             ));
         }
-        Ok((port.to_string(), signal.to_string()))
+        Ok(full)
     }
 
     fn parse_fact_call(&mut self) -> Result<FactCall, String> {

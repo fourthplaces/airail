@@ -14,12 +14,12 @@ rail receipt_tracker (version: v1, host: "mothership/v1", mode: closed) {
     each receiptList <- ui.rows (key: id) as ReceiptRow {
       merchant <- row.merchant
       amount   <- row.amount
-      on deleteBtn.click -> deleteClicked(row.id)
+      on deleted -> deleteClicked(row.id)
     }
-    merchantIn  <- ui.draftMerchant
-    on merchantIn.change -> draftEdited
-    on saveBtn.click     -> saveClicked
-    on cancelBtn.click   -> cancelClicked
+    draftMerchant <- ui.draftMerchant
+    on merchantChanged -> draftEdited
+    on saveRequested   -> saveClicked
+    on cancelRequested -> cancelClicked
   }
 
   routes (mode: durable) {

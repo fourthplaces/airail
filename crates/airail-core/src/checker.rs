@@ -666,58 +666,19 @@ fn check_routes_and_cascades(rail: &RailFile, diags: &mut Vec<Diagnostic>) {
 struct PortInfo {
     kind: String,
     states: Vec<String>,
-    signals: Option<Vec<String>>,
 }
 
-/// Platform-agnostic port lookup against target manifest (`ui.manifest.v1` or generic host manifest).
-/// Prefers unified `components[name].ports[port]`; falls back to legacy `variants`/`slots`/`props`/`nodes`.
+/// Platform-agnostic port lookup against canonical `ui.manifest.v1` `components[name].ports[port]`.
 fn lookup_port(comp: &Json, port: &str) -> Option<PortInfo> {
-    if let Some(ports) = comp.get("ports").and_then(Json::as_obj) {
-        let p = ports.get(port)?;
-        let kind = p.get("kind").and_then(Json::as_str).unwrap_or("port").to_string();
-        let states = p
-            .get("states")
-            .and_then(Json::as_arr)
-            .map(|a| a.iter().filter_map(|v| v.as_str().map(String::from)).collect())
-            .unwrap_or_default();
-        let signals = p
-            .get("signals")
-            .and_then(Json::as_arr)
-            .map(|a| a.iter().filter_map(|v| v.as_str().map(String::from)).collect());
-        return Some(PortInfo { kind, states, signals });
-    }
-    // Legacy manifest shape fallback (no hardcoded HTML tags)
-    if let Some(vs) = comp.get("variants").and_then(Json::as_obj)
-        && let Some(arr) = vs.get(port).and_then(Json::as_arr)
-    {
-        return Some(PortInfo {
-            kind: "variant".into(),
-            states: arr.iter().filter_map(|v| v.as_str().map(String::from)).collect(),
-            signals: None,
-        });
-    }
-    if comp
-        .get("slots")
+    let ports = comp.get("ports").and_then(Json::as_obj)?;
+    let p = ports.get(port)?;
+    let kind = p.get("kind").and_then(Json::as_str).unwrap_or("port").to_string();
+    let states = p
+        .get("states")
         .and_then(Json::as_arr)
-        .is_some_and(|a| a.iter().any(|v| v.as_str() == Some(port)))
-    {
-        return Some(PortInfo { kind: "slot".into(), states: vec![], signals: None });
-    }
-    if comp
-        .get("props")
-        .and_then(Json::as_arr)
-        .is_some_and(|a| a.iter().any(|v| v.as_str() == Some(port)))
-    {
-        return Some(PortInfo { kind: "prop".into(), states: vec![], signals: None });
-    }
-    if comp
-        .get("nodes")
-        .and_then(Json::as_obj)
-        .is_some_and(|m| m.contains_key(port))
-    {
-        return Some(PortInfo { kind: "node".into(), states: vec![], signals: None });
-    }
-    None
+        .map(|a| a.iter().filter_map(|v| v.as_str().map(String::from)).collect())
+        .unwrap_or_default();
+    Some(PortInfo { kind, states })
 }
 
 /// Collect required ports from target manifest (`ports[p].required == true`).
@@ -734,38 +695,24 @@ fn required_ports(comp: &Json) -> Vec<String> {
     out
 }
 
-/// Look up an encapsulated component-level signal declaration in `ui.manifest.v1`
-/// (`components[comp].signals[sig]` or `components[comp].ports[sig]` with `kind: "signal"`).
+/// Look up an encapsulated component-level signal port in `ui.manifest.v1`
+/// (`components[comp].ports[sig]` with `kind == "signal"`).
 /// Returns `Some(params_map)` mapping parameter name -> type string when found.
 fn lookup_ui_signal_params(comp: &Json, sig: &str) -> Option<BTreeMap<String, String>> {
-    if let Some(sigs) = comp.get("signals").and_then(Json::as_obj)
-        && let Some(entry) = sigs.get(sig)
-    {
-        let mut params = BTreeMap::new();
-        if let Some(pm) = entry.get("params").and_then(Json::as_obj) {
-            for (k, v) in pm {
-                if let Some(ty) = v.as_str() {
-                    params.insert(k.clone(), ty.to_string());
-                }
+    let ports = comp.get("ports").and_then(Json::as_obj)?;
+    let p = ports.get(sig)?;
+    if p.get("kind").and_then(Json::as_str) != Some("signal") {
+        return None;
+    }
+    let mut params = BTreeMap::new();
+    if let Some(pm) = p.get("params").and_then(Json::as_obj) {
+        for (k, v) in pm {
+            if let Some(ty) = v.as_str() {
+                params.insert(k.clone(), ty.to_string());
             }
         }
-        return Some(params);
     }
-    if let Some(ports) = comp.get("ports").and_then(Json::as_obj)
-        && let Some(p) = ports.get(sig)
-        && p.get("kind").and_then(Json::as_str) == Some("signal")
-    {
-        let mut params = BTreeMap::new();
-        if let Some(pm) = p.get("params").and_then(Json::as_obj) {
-            for (k, v) in pm {
-                if let Some(ty) = v.as_str() {
-                    params.insert(k.clone(), ty.to_string());
-                }
-            }
-        }
-        return Some(params);
-    }
-    None
+    Some(params)
 }
 
 fn normalize_payload_type(raw: &str) -> String {
@@ -1094,54 +1041,20 @@ fn check_mount_block(
                     }
                 }
             }
-            MountItem::Signal { port, signal, call, span, .. } => {
-                let mut encap_params: Option<BTreeMap<String, String>> = None;
-                if port.is_empty() {
-                    wired_ports.insert(signal.clone());
-                    if let Some(comp) = ui_comp {
-                        match lookup_ui_signal_params(comp, signal) {
-                            None => diags.push(Diagnostic::err_id(
-                                "RAIL-MOUNT-SIGNAL",
-                                span.line,
-                                &mb.component,
-                                Some(signal.clone()),
-                                format!("mount:{}:signal:{signal}", mb.component),
-                                format!("declared signal '{signal}' not found on target '{}'", mb.component),
-                            )),
-                            Some(params) => encap_params = Some(params),
-                        }
-                    }
-                } else {
-                    wired_ports.insert(port.clone());
-                    if let Some(comp) = ui_comp {
-                        match lookup_port(comp, port) {
-                            None => diags.push(Diagnostic::err_id(
-                                "RAIL-MOUNT-PORT",
-                                span.line,
-                                &mb.component,
-                                Some(port.clone()),
-                                format!("mount:{}:port:{port}", mb.component),
-                                format!("signal port '{port}' not declared on target '{}'", mb.component),
-                            )),
-                            Some(pinfo) => {
-                                if let Some(allowed) = &pinfo.signals
-                                    && !allowed.iter().any(|s| s == signal)
-                                {
-                                    diags.push(Diagnostic::err_id(
-                                        "RAIL-MOUNT-SIGNAL",
-                                        span.line,
-                                        &mb.component,
-                                        Some(signal.clone()),
-                                        format!("mount:{}:port:{port}:signal:{signal}", mb.component),
-                                        format!(
-                                            "signal '{signal}' is not valid on port '{port}' of '{}' (allowed: [{}])",
-                                            mb.component,
-                                            allowed.join(", ")
-                                        ),
-                                    ));
-                                }
-                            }
-                        }
+            MountItem::Signal { signal, call, span, .. } => {
+                wired_ports.insert(signal.clone());
+                let mut ui_sig_params: Option<BTreeMap<String, String>> = None;
+                if let Some(comp) = ui_comp {
+                    match lookup_ui_signal_params(comp, signal) {
+                        None => diags.push(Diagnostic::err_id(
+                            "RAIL-MOUNT-SIGNAL",
+                            span.line,
+                            &mb.component,
+                            Some(signal.clone()),
+                            format!("mount:{}:signal:{signal}", mb.component),
+                            format!("declared signal '{signal}' not found on target '{}'", mb.component),
+                        )),
+                        Some(params) => ui_sig_params = Some(params),
                     }
                 }
                 if m_ctx.is_some() && !valid_in_facts.contains(&call.fact) {
@@ -1168,7 +1081,7 @@ fn check_mount_block(
                         check_view_path(m_ctx, arg, call.span, diags);
                     }
                 }
-                if let Some(ref ui_params) = encap_params {
+                if let Some(ref ui_params) = ui_sig_params {
                     check_signal_payload(
                         &mb.component,
                         signal,
@@ -1309,55 +1222,19 @@ fn check_mount_block(
                         check_item_path(m_ctx, elem_struct_fields, &b.from, b.span, diags);
                     }
                     for s in &arm.body.signals {
-                        let mut encap_params: Option<BTreeMap<String, String>> = None;
-                        if s.port.is_empty() {
-                            arm_wired.insert(s.signal.clone());
-                            if let Some(ac) = arm_comp {
-                                match lookup_ui_signal_params(ac, &s.signal) {
-                                    None => diags.push(Diagnostic::err_id(
-                                        "RAIL-MOUNT-SIGNAL",
-                                        s.span.line,
-                                        &arm.target,
-                                        Some(s.signal.clone()),
-                                        format!("mount:{}:signal:{}", arm.target, s.signal),
-                                        format!("declared signal '{}' not found on target '{}'", s.signal, arm.target),
-                                    )),
-                                    Some(params) => encap_params = Some(params),
-                                }
-                            }
-                        } else {
-                            arm_wired.insert(s.port.clone());
-                            if let Some(ac) = arm_comp {
-                                match lookup_port(ac, &s.port) {
-                                    None => diags.push(Diagnostic::err_id(
-                                        "RAIL-MOUNT-PORT",
-                                        s.span.line,
-                                        &arm.target,
-                                        Some(s.port.clone()),
-                                        format!("mount:{}:port:{}", arm.target, s.port),
-                                        format!("signal port '{}' not declared on target '{}'", s.port, arm.target),
-                                    )),
-                                    Some(pinfo) => {
-                                        if let Some(allowed) = &pinfo.signals
-                                            && !allowed.iter().any(|x| x == &s.signal)
-                                        {
-                                            diags.push(Diagnostic::err_id(
-                                                "RAIL-MOUNT-SIGNAL",
-                                                s.span.line,
-                                                &arm.target,
-                                                Some(s.signal.clone()),
-                                                format!("mount:{}:port:{}:signal:{}", arm.target, s.port, s.signal),
-                                                format!(
-                                                    "signal '{}' is not valid on port '{}' of '{}' (allowed: [{}])",
-                                                    s.signal,
-                                                    s.port,
-                                                    arm.target,
-                                                    allowed.join(", ")
-                                                ),
-                                            ));
-                                        }
-                                    }
-                                }
+                        arm_wired.insert(s.signal.clone());
+                        let mut ui_sig_params: Option<BTreeMap<String, String>> = None;
+                        if let Some(ac) = arm_comp {
+                            match lookup_ui_signal_params(ac, &s.signal) {
+                                None => diags.push(Diagnostic::err_id(
+                                    "RAIL-MOUNT-SIGNAL",
+                                    s.span.line,
+                                    &arm.target,
+                                    Some(s.signal.clone()),
+                                    format!("mount:{}:signal:{}", arm.target, s.signal),
+                                    format!("declared signal '{}' not found on target '{}'", s.signal, arm.target),
+                                )),
+                                Some(params) => ui_sig_params = Some(params),
                             }
                         }
                         if m_ctx.is_some() && !valid_in_facts.contains(&s.call.fact) {
@@ -1373,7 +1250,7 @@ fn check_mount_block(
                         for arg in &s.call.args {
                             check_item_path(m_ctx, elem_struct_fields, arg, s.call.span, diags);
                         }
-                        if let Some(ref ui_params) = encap_params {
+                        if let Some(ref ui_params) = ui_sig_params {
                             check_signal_payload(
                                 &arm.target,
                                 &s.signal,

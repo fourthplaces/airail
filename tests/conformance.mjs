@@ -122,10 +122,10 @@ await test('E2E Positive: .machine + .rail -> dotwork scaffold -> rail build -> 
       label <- row.id
       meta  <- row.amount
     }
-    queryIn <- ui.query
-    on queryIn.change -> queryChanged
-    on submitBtn.click -> submitClicked
-    on resetBtn.click  -> resetClicked
+    query <- ui.query
+    on queryChanged -> queryChanged
+    on submitRequested -> submitClicked
+    on resetRequested  -> resetClicked
   }
 
   routes (mode: durable) {
@@ -208,7 +208,7 @@ await test('E2E Positive: .machine + .rail -> dotwork scaffold -> rail build -> 
   const tsx = fs.readFileSync(path.join(appDir, 'mounts/ledger.mounts.tsx'), 'utf8');
   const swift = fs.readFileSync(path.join(appDir, 'mounts/ledger.mounts.swift'), 'utf8');
   const metal = fs.readFileSync(path.join(appDir, 'mounts/ledger.metal.mjs'), 'utf8');
-  assert.ok(tsx.includes('submitBtnDisabled: !canAccept("submitClicked")'));
+  assert.ok(tsx.includes('submitRequestedDisabled: !canAccept("submitClicked")'));
   assert.ok(swift.includes('ForEach(store.ui.rows, id: \\.id)'));
   assert.ok(metal.includes('export function mountApp'));
   assert.ok(!metal.includes('from "react"'), 'metal emitter must NEVER import React');

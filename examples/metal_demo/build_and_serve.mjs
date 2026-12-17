@@ -57,15 +57,40 @@ function buildCleanRoomMetal() {
   const pureSrcPath = path.join(DIST_DIR, 'gen/invoice_desk.pure.ts');
 
   fs.copyFileSync(path.join(RUN4_DIR, 'invoice_desk.machine'), machinePath);
-  fs.copyFileSync(path.join(RUN4_DIR, 'ui/app.pc'), pcPath);
+  // Upgrade Run-4 app.pc to declare typed component `signal`s + pure event forwarding
+  const pcSrc = fs
+    .readFileSync(path.join(RUN4_DIR, 'ui/app.pc'), 'utf8')
+    .replace(
+      'public component InvoiceDeskApp {\n  variant phase = idle | scanning | reviewing | awaiting_approval | paying | error\n  variant overCap = false | true',
+      `public component InvoiceDeskApp {
+  prop searchQuery: string = ""
+  variant phase = idle | scanning | reviewing | awaiting_approval | paying | error
+  variant overCap = false | true
+  signal searchChanged(query: string)
+  signal pasteRequested(rawText: string)
+  signal editRequested(vendor: string, amountCents: number)
+  signal payoutRequested
+  signal approvalSigned
+  signal cancelRequested`,
+    )
+    .replace(
+      'input searchInput(type: "text", placeholder: "Search by vendor or invoice") {',
+      'input searchInput(type: "text", placeholder: "Search by vendor or invoice", value: searchQuery) {\n        on input -> searchChanged',
+    )
+    .replace('button pasteBtn(type: "button") {', 'button pasteBtn(type: "button") {\n        on press -> pasteRequested')
+    .replace('button editBtn(type: "button") {', 'button editBtn(type: "button") {\n        on press -> editRequested')
+    .replace('button requestBtn(type: "button") {', 'button requestBtn(type: "button") {\n        on press -> payoutRequested')
+    .replace('button approveBtn(type: "button") {', 'button approveBtn(type: "button") {\n        on press -> approvalSigned')
+    .replace('button cancelBtn(type: "button") {', 'button cancelBtn(type: "button") {\n        on press -> cancelRequested');
+  fs.writeFileSync(pcPath, pcSrc);
   fs.copyFileSync(path.join(RUN4_DIR, 'gen/invoice_desk.pure.ts'), pureSrcPath);
 
-  // Upgrade Run-4 invoice_desk.rail to v0.2 platform-agnostic mount syntax & statically evaluated `always` laws
+  // Upgrade Run-4 invoice_desk.rail to 100% DOM-blind 1-segment signal wiring & statically evaluated `always` laws
   const railSrc = fs
     .readFileSync(path.join(RUN4_DIR, 'invoice_desk.rail'), 'utf8')
     .replace(
       /mount InvoiceDeskApp to invoice_desk\.flow \{[\s\S]*?\n  \}/,
-      `mount InvoiceDeskApp to invoice_desk.flow {\n    phase       <- ui.phase\n    overCap     <- ui.overCap\n    budgetLabel <- ui.budgetLabel\n    vendorLabel <- ui.vendorLabel\n    amountLabel <- ui.amountLabel\n    errorLabel  <- ui.error\n    each invoiceList <- ui.rows (key: id) as InvoiceRow {\n      label <- row.vendor\n      meta  <- row.invoiceNumber\n    }\n    searchInput <- ui.searchQuery\n    on searchInput.input  -> searchChanged\n    on searchInput.change -> searchChanged\n    on pasteBtn.click     -> pasteSubmitted\n    on editBtn.click      -> draftEdited\n    on requestBtn.click   -> requestPayoutClicked\n    on approveBtn.click   -> approvalSigned\n    on cancelBtn.click    -> cancelClicked\n  }`,
+      `mount InvoiceDeskApp to invoice_desk.flow {\n    phase       <- ui.phase\n    overCap     <- ui.overCap\n    budgetLabel <- ui.budgetLabel\n    vendorLabel <- ui.vendorLabel\n    amountLabel <- ui.amountLabel\n    errorLabel  <- ui.error\n    each invoiceList <- ui.rows (key: id) as InvoiceRow {\n      label <- row.vendor\n      meta  <- row.invoiceNumber\n    }\n    searchQuery <- ui.searchQuery\n    on searchChanged   -> searchChanged\n    on pasteRequested  -> pasteSubmitted\n    on editRequested   -> draftEdited\n    on payoutRequested -> requestPayoutClicked\n    on approvalSigned  -> approvalSigned\n    on cancelRequested -> cancelClicked\n  }`,
     )
     .replace(
       /always "never submit payout without prior approval"[\s\S]*?\}/,

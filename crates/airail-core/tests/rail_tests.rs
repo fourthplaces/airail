@@ -136,7 +136,7 @@ rail bad_app (version: v1, host: "mothership/v1", mode: closed) {
   mount App to ctx.flow {
     phase <- ui.phase
     leak  <- ui.token
-    on saveBtn.click -> saveClicked
+    on saved -> saveClicked
   }
   routes (mode: durable) {
     on a.ev -> b (dedupe: id)
@@ -153,8 +153,8 @@ rail bad_app (version: v1, host: "mothership/v1", mode: closed) {
           "ports": {
             "phase": { "kind": "variant", "states": ["idle"] },
             "leak": { "kind": "slot" },
-            "saveBtn": { "kind": "control", "signals": ["press", "click"], "required": true },
-            "unusedDeleteBtn": { "kind": "control", "signals": ["press", "click"], "required": true }
+            "saved": { "kind": "signal", "event": "press", "params": {}, "required": true },
+            "unusedDeleted": { "kind": "signal", "event": "press", "params": {}, "required": true }
           }
         }
       }
@@ -434,13 +434,13 @@ rail studio_mini (version: v1, host: "mothership/v1", mode: closed) {
   mount Workspace to editor.flow {
     phase <- ui.phase
     title <- ui.title
-    nameIn <- ui.draftName
-    on nameIn.input -> draftChanged
-    on nameIn.commit -> draftCommitted
-    on nameIn.cancel -> draftCancelled
+    draftName <- ui.draftName
+    on nameChanged   -> draftChanged
+    on nameCommitted -> draftCommitted
+    on nameCancelled -> draftCancelled
 
     when ui.confirmOpen mount ConfirmDialog at modalSlot {
-      on confirmBtn.press -> confirmAccepted
+      on confirmed -> confirmAccepted
     }
 
     match ui.activeTab at bodySlot {
@@ -451,11 +451,11 @@ rail studio_mini (version: v1, host: "mothership/v1", mode: closed) {
         each trackList <- timeline.rows (key: id) match kind {
           text => TextRow {
             label <- row.label
-            on removeBtn.press -> removeRow(row.id)
+            on removed -> removeRow(row.id)
           }
           code => CodeRow {
             snippet <- row.label
-            on copyBtn.press -> copyRow(row.id)
+            on copied -> copyRow(row.id)
           }
         }
       }
@@ -471,14 +471,17 @@ rail studio_mini (version: v1, host: "mothership/v1", mode: closed) {
           "ports": {
             "phase": { "kind": "variant", "states": ["idle", "editing"] },
             "title": { "kind": "prop" },
-            "nameIn": { "kind": "input", "signals": ["input", "change", "commit", "cancel"], "required": true },
+            "draftName": { "kind": "prop" },
+            "nameChanged": { "kind": "signal", "event": "input", "params": {}, "required": true },
+            "nameCommitted": { "kind": "signal", "event": "commit", "params": {}, "required": true },
+            "nameCancelled": { "kind": "signal", "event": "cancel", "params": {}, "required": true },
             "modalSlot": { "kind": "slot" },
             "bodySlot": { "kind": "slot" }
           }
         },
         "ConfirmDialog": {
           "ports": {
-            "confirmBtn": { "kind": "control", "signals": ["press", "click"], "required": true }
+            "confirmed": { "kind": "signal", "event": "press", "params": {}, "required": true }
           }
         },
         "InspectorPanel": {
@@ -490,13 +493,13 @@ rail studio_mini (version: v1, host: "mothership/v1", mode: closed) {
         "TextRow": {
           "ports": {
             "label": { "kind": "prop" },
-            "removeBtn": { "kind": "control", "signals": ["press", "click"], "required": true }
+            "removed": { "kind": "signal", "event": "press", "params": {}, "required": true }
           }
         },
         "CodeRow": {
           "ports": {
             "snippet": { "kind": "prop" },
-            "copyBtn": { "kind": "control", "signals": ["press", "click"], "required": true }
+            "copied": { "kind": "signal", "event": "press", "params": {}, "required": true }
           }
         }
       }
@@ -549,13 +552,13 @@ rail studio_mini (version: v1, host: "mothership/v1", mode: closed) {
     assert!(ascii.contains("each trackList <- timeline.rows (key: id) match kind"));
 
     // Negative 1: Non-exhaustive match fails with RAIL-MATCH-EXHAUSTIVE
-    let missing_arm = src.replace("code => CodeRow {\n            snippet <- row.label\n            on copyBtn.press -> copyRow(row.id)\n          }", "");
+    let missing_arm = src.replace("code => CodeRow {\n            snippet <- row.label\n            on copied -> copyRow(row.id)\n          }", "");
     let r_miss = parser::parse_rail(&missing_arm).unwrap();
     let rep_miss = checker::check_rail(&r_miss, &ctx);
     assert!(rep_miss.diagnostics.iter().any(|d| d.code == "RAIL-MATCH-EXHAUSTIVE"), "{:?}", rep_miss.diagnostics);
 
-    // Negative 2: Invalid signal on port fails with RAIL-MOUNT-SIGNAL
-    let bad_sig = src.replace("on confirmBtn.press -> confirmAccepted", "on confirmBtn.keydown -> confirmAccepted");
+    // Negative 2: Undeclared signal fails with RAIL-MOUNT-SIGNAL
+    let bad_sig = src.replace("on confirmed -> confirmAccepted", "on keydown -> confirmAccepted");
     let r_sig = parser::parse_rail(&bad_sig).unwrap();
     let rep_sig = checker::check_rail(&r_sig, &ctx);
     assert!(rep_sig.diagnostics.iter().any(|d| d.code == "RAIL-MOUNT-SIGNAL"), "{:?}", rep_sig.diagnostics);
@@ -574,13 +577,14 @@ rail cyc (version: v1, mode: advisory) {
     let rep_cyc = checker::check_rail(&r_cyc, &checker::CheckContext::default());
     assert!(rep_cyc.diagnostics.iter().any(|d| d.code == "RAIL-MOUNT-CYCLE"), "{:?}", rep_cyc.diagnostics);
 
-    // Negative 4: Legacy UI keywords rejected at parse
+    // Negative 4: Legacy UI keywords AND DOM-reaching 2-segment mount signals rejected at parse
     for bad_kw in [
         "rail x (version: v1) { mount A to m.f { variant p <- ui.p } }",
         "rail x (version: v1) { mount A to m.f { slot s <- ui.s } }",
         "rail x (version: v1) { mount A to m.f { list r <- ui.r (key: id) as Row } }",
         "rail x (version: v1) { mount A to m.f { input n <- ui.n, on change -> go } }",
         "rail x (version: v1) { mount A to m.f { each a <- ui.a (key: id) as R { each b <- row.b (key: id) as S } } }",
+        "rail x (version: v1) { mount A to m.f { on saveBtn.click -> go } }",
     ] {
         assert!(parser::parse_rail(bad_kw).is_err(), "expected parse rejection for: {bad_kw}");
     }
@@ -597,10 +601,6 @@ fn encapsulated_signals_and_payload_typechecking() {
             "rows": { "kind": "slot" },
             "queryChanged": { "kind": "signal", "event": "input", "params": { "value": "string" }, "required": true },
             "sortRequested": { "kind": "signal", "event": "press", "params": {}, "required": true }
-          },
-          "signals": {
-            "queryChanged": { "event": "input", "params": { "value": "string" } },
-            "sortRequested": { "event": "press", "params": {} }
           }
         },
         "FolderRow": {
@@ -608,10 +608,6 @@ fn encapsulated_signals_and_payload_typechecking() {
             "label": { "kind": "prop" },
             "toggled": { "kind": "signal", "event": "press", "params": {}, "required": true },
             "renamed": { "kind": "signal", "event": "commit", "params": { "value": "string" }, "required": true }
-          },
-          "signals": {
-            "toggled": { "event": "press", "params": {} },
-            "renamed": { "event": "commit", "params": { "value": "string" } }
           }
         }
       }
@@ -668,8 +664,8 @@ rail encap_demo (version: v1, host: web, mode: closed) {
     assert_eq!(report.outcome, checker::CheckOutcome::Pass, "{:?}", report.diagnostics);
 
     let topo_str = emit::emit_topology_json(&rail, good_src);
-    assert!(topo_str.contains("\"encapsulated\": true"), "topology must mark encapsulated signals:\n{topo_str}");
-    assert!(topo_str.contains("\"port\": null, \"signal\": \"queryChanged\""), "topology:\n{topo_str}");
+    assert!(topo_str.contains("\"signal\": \"queryChanged\", \"send\": \"filterChanged\""), "topology:\n{topo_str}");
+    assert!(!topo_str.contains("\"port\": null"), "topology should not emit redundant null port:\n{topo_str}");
 
     // Negative 1: Type mismatch (UI signal provides string `value`, machine fact expects u64 `value`)
     let bad_ty = good_src.replace("on queryChanged -> filterChanged", "on queryChanged -> countSet");

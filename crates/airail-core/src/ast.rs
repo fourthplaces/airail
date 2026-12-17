@@ -346,7 +346,6 @@ pub struct ItemBinding {
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct ItemSignal {
-    pub port: String,
     pub signal: String,
     pub call: FactCall,
     pub always_enabled: bool,
@@ -382,9 +381,8 @@ pub enum MountItem {
         from: String,
         span: Span,
     },
-    /// `on port.signal -> fact(item.field)?`
+    /// `on signal -> fact(item.field)?`
     Signal {
-        port: String,
         signal: String,
         call: FactCall,
         always_enabled: bool,
