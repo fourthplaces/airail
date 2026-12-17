@@ -1,0 +1,79 @@
+rail rootsignal (version: v1, host: "rootsignal/v1", mode: closed) {
+  layers [base, tool, data, inlet, service, engine, api]
+
+  cap {
+    store     postgres (extensions: [pgvector], write: strong, replicas: eventual(5s))
+    blob      object_store (env: "ROOTSIGNAL_STORE")
+    providers (
+      required: [openrouter, jev, mapbox],
+      optional: [exa, serper, courtlistener, socialcrawl],
+    )
+    taint untrusted: [rosetta.raw_page, archive.captured_html]
+  }
+
+  // base
+  organ text            (layer: base, allow: [])
+  organ rosetta_adapter (layer: base, allow: [])
+
+  // tool
+  organ memo      (layer: tool, allow: [], reaches: [database])
+  organ embedding (layer: tool, allow: [memo, text], reaches: [database, model])
+  organ linker    (layer: tool, allow: [text])
+  organ pilot     (layer: tool, allow: [rosetta_adapter])
+  organ stencil   (layer: tool, allow: [rosetta_adapter, memo], reaches: [database])
+
+  // data
+  organ archive           (layer: data, allow: [], reaches: [database, blob_store])
+  organ jotpad            (layer: data, allow: [], reaches: [clock, database])
+  organ extraction        (layer: data, allow: [memo, text], reaches: [model])
+  organ murmur_groups     (layer: data, allow: [linker, text], reaches: [database])
+  organ murmur_reader     (layer: data, allow: [murmur_groups], reaches: [database_read], consistency: eventual(5s))
+  organ murmur_seamstress (layer: data, allow: [linker, murmur_groups, murmur_reader])
+  organ murmur_tree       (layer: data, allow: [embedding, memo, murmur_groups, murmur_reader, murmur_seamstress, text], reaches: [database, model])
+
+  // inlet
+  organ rosetta            (layer: inlet, allow: [rosetta_adapter, archive, memo], reaches: [network, model])
+  organ rosetta_connectors (layer: inlet, allow: [rosetta_adapter], reaches: [network])
+
+  // service
+  organ scout          (layer: service, shape: worker_pool, concurrency: 32, allow: [rosetta, archive, jotpad, text], reaches: [database])
+  organ almanac        (layer: service, allow: [linker, rosetta, extraction, text, embedding, archive, memo], dev_allow: [stencil, rosetta_adapter], reaches: [database])
+  organ murmur_members (layer: service, allow: [almanac, embedding, linker, memo, murmur_groups, murmur_reader, murmur_seamstress, murmur_tree, text], dev_allow: [archive, extraction, rosetta, rosetta_adapter], reaches: [database])
+
+  // api
+  app organ core (layer: api, shape: sharded(run_id), allow: [
+    embedding, almanac, murmur_groups, murmur_reader, murmur_members,
+    murmur_tree, murmur_seamstress, archive, jotpad, scout,
+    rosetta, rosetta_connectors, extraction, text, memo, pilot, stencil,
+  ], reaches: [database])
+  app organ migrate (layer: api, shape: job, allow: [
+    archive, memo, embedding, almanac, stencil, murmur_groups, murmur_tree, murmur_members, core, scout,
+  ], reaches: [database])
+  app organ rootsignal (layer: api, shape: stateless, exposure: private_vpc, allow: [
+    almanac, archive, core, extraction, memo, migrate,
+  ], reaches: [database])
+
+  // dev
+  dev organ xtask        (allow: [])
+  dev organ data_migrate (allow: [migrate, memo, archive, rosetta, core])
+
+  routes (mode: durable) {
+    on scout.url_found        -> almanac (dedupe: canonical_url, deadline: 30s)
+    on almanac.page_recorded  -> murmur_seamstress (dedupe: page_hash, deadline: 60s)
+    on murmur_seamstress.proposals_ready -> core (dedupe: pass_id, deadline: 15s)
+  }
+
+  routes (boundary: internal) {
+    external("omono.nebari") -> rootsignal.graphql (mode: rpc, auth: private_vpc, deadline: 45s)
+  }
+
+  always "base layer stays pure: never reaches database, network, or model" {
+    no_reach(base, database) and no_reach(base, network) and no_reach(base, model)
+  }
+  always "base and tool layers never depend on api layer" {
+    no_dep(base, api) and no_dep(tool, api)
+  }
+  always "murmur_groups stays offline and model-free" {
+    no_reach(murmur_groups, network) and no_reach(murmur_groups, model)
+  }
+}

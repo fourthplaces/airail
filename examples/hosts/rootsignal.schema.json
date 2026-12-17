@@ -1,0 +1,9 @@
+{
+  "schema": "host.schema.v1",
+  "host": "rootsignal/v1",
+  "capabilities": {
+    "store": { "supports_replicas": true },
+    "blob": {},
+    "providers": {}
+  }
+}

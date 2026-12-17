@@ -1,4 +1,4 @@
 /target
-.DS_Store
-*.log
-generated/
+Cargo.lock
+experiment/runs/
+examples/metal_demo/dist/

@@ -1,5 +1,0 @@
-# trust.lock — Passkey-signed Trust Contract (DO NOT EDIT BY HAND)
-signer=craig
-digest=sha256:634aeb857d2d70b47eab9663702e9f25912c0d22dfe109a6807ae3d17d8a1aff
-signature=pk1:a22d6e57b3ac1ec19da48ce4e4ad0438e222b7b15963d5bfd7bf2bdeaf42fd17
-canonical={"version":1,"workflow":"unplug-broadsheet-publish","max_budget_micro_usd":2500000,"stratified_audit_pct":10,"allowed_declassify_sites":1,"capabilities":{"rootsignal_research":{"egress_label":"public","irreversible":false,"approvers":[],"quorum":1,"channels":[],"max_call_micro_usd":1000000},"unplug_mint_edition":{"egress_label":"public","irreversible":true,"approvers":["owner","tim"],"quorum":1,"channels":["sidecar:curtain","sms:after-15m"],"ttl":"72h","on_stale":"merge_preserving_locks","max_call_micro_usd":0},"unplug_synthesize":{"egress_label":"workspace","irreversible":false,"approvers":[],"quorum":1,"channels":[],"max_call_micro_usd":500000}}}

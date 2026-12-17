@@ -1,6 +1,0 @@
-# trust.lock — Passkey-signed Trust Contract (DO NOT EDIT BY HAND)
-signer=craig
-digest=sha256:712440c062350fb43c90844e3bdd91a1b53c4840b0db9ab3f74e1daa292c72f0
-signature=pk1:861e8c890b7e1feef0c69e645f640d6784afb88bd634a7c15fb385d363763784
-canonical={"version":1,"workflow":"repo-guards","max_budget_micro_usd":0,"stratified_audit_pct":0,"allowed_declassify_sites":0,"protected_files":["scripts/check-trust-walls.mjs"]}
-protected={"scripts/check-trust-walls.mjs":"e09daa41a114b782157b5035f16edb28d90b119daaa19e2a0ef8ecf493b11d79"}

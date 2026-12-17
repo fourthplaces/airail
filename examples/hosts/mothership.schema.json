@@ -1,0 +1,17 @@
+{
+  "schema": "host.schema.v1",
+  "host": "mothership/v1",
+  "capabilities": {
+    "llm": { "requires_budget": true, "tools_default": "none" },
+    "store": { "requires_scope": true, "cas_supported": true },
+    "http": { "requires_allowlist": true },
+    "payout": { "irreversible": true },
+    "blob": { "max_mb": 250 },
+    "query_readonly": { "max_rows": 10000 }
+  },
+  "default_limits": {
+    "max_step_ms": 50,
+    "max_payload_bytes": 65536,
+    "max_storage_mb": 25
+  }
+}

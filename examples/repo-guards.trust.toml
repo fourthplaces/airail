@@ -1,8 +1,0 @@
-# Guard-only lockfile pattern (e.g., Root Signal `ci/` + `dev/xtask/` or Omono `blocks.toml`).
-# Omits `max_budget_micro_usd` and `capabilities` (fail-closed: $0 budget, 0 capabilities)
-# and seals the SHA-256 hash of every listed guard file/directory into `trust.lock`.
-version = 1
-workflow = "repo-guards"
-protected_files = [
-  "scripts/check-trust-walls.mjs",
-]

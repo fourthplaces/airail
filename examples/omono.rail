@@ -1,0 +1,34 @@
+rail omono (version: v1, host: "omono/v1", mode: closed) {
+  layers [pure, keeper, plug, app]
+
+  cap {
+    store postgres (write: strong)
+  }
+
+  // TypeScript pure packages
+  organ live_view (layer: pure, allow: [], reaches: [])
+  organ kernel    (layer: pure, allow: [live_view], reaches: [])
+
+  // Rust persistence keeper
+  organ accounts  (layer: keeper, allow: [], reaches: [database])
+
+  // TypeScript & Rust plugs
+  organ research_client (layer: plug, allow: [live_view], reaches: [network])
+  organ workbench_core  (layer: plug, allow: [live_view, kernel, research_client], reaches: [network])
+  organ twilio_rs       (layer: plug, allow: [], reaches: [network])
+
+  // Apps / Windows / Doors
+  app organ workbench (layer: app, allow: [live_view, kernel, workbench_core], reaches: [])
+  app organ mcp       (layer: app, allow: [], reaches: [network, environment, clock])
+  app organ omono     (layer: app, allow: [accounts, twilio_rs], reaches: [database, network, environment, clock, model])
+
+  always "pure layer stays zero-I/O (never reaches database, network, or model)" {
+    no_reach(pure, database) and no_reach(pure, network) and no_reach(pure, model)
+  }
+  always "pure and keeper layers never depend upward on plug or app" {
+    no_dep(pure, plug) and no_dep(pure, app) and no_dep(keeper, plug) and no_dep(keeper, app)
+  }
+  always "twilio_rs never touches database" {
+    no_reach(twilio_rs, database)
+  }
+}

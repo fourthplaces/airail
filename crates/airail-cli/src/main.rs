@@ -1,568 +1,541 @@
-//! The `airail` CLI — Outer Fortress Launcher, Ed25519 Trust Ratchet, Live Canaries & Audit Verifier:
-//!   airail keygen       [--signer <name>] [--key-file <path>]
-//!   airail sign         <trust.toml> [--lock <file>] [--root <dir>] [--key-file <path>]
-//!   airail check        <trust.toml> [--lock <file>] [--root <dir>] [--pubkey <ed25519:...>]
-//!   airail run          --trust <trust.toml> [--lock <file>] [--root <dir>] [--audit-log <file>] -- <cmd> [args...]
-//!   airail test-walls   <trust.toml>
-//!   airail verify-audit <audit.jsonl>
-//!   airail audit        <dir-of-pages-json>
-//!   airail dev          <trust.toml> [--port 4180] [--key-file <path>]
+#![forbid(unsafe_code)]
 
-use std::collections::BTreeMap;
+//! `rail` CLI — Air Rail (`.rail`) v0.2 verifier, schematic viewer, semantic diff ratchet,
+//! shrinking baseline tool, and canonical policy/topology emitter.
+//!
+//! Exit codes for `rail check`:
+//!   0 = PASS       (required evidence established, zero violations)
+//!   1 = FAIL       (violation demonstrated)
+//!   2 = USAGE      (invalid CLI invocation)
+//!   3 = INCOMPLETE (required evidence unavailable in closed/ratchet mode)
+
+use airail_core::{baseline, checker, diff, emit, json, parser, view, workspace};
 use std::env;
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::process::ExitCode;
+use std::process::{self, Command};
 
-use airail_fence::proxy::DomainHoldMode;
-use airail_fence::{ensure_ambient_files, run_fenced_command, RunOptions};
-use airail_gate::{
-    bar, hash_protected_paths, verify_audit_chain, verify_protected_files, OperatorKeypair,
-    OperatorPubkey, RatchetVerdict, TrustManifest,
-};
+fn main() {
+    let args: Vec<String> = env::args().skip(1).collect();
+    if args.is_empty() {
+        print_usage();
+        process::exit(2);
+    }
 
-fn default_lock_path(toml_path: &Path) -> PathBuf {
-    let mut p = toml_path.to_path_buf();
-    let stem = toml_path.file_stem().and_then(|s| s.to_str()).unwrap_or("trust");
-    let clean = stem.strip_suffix(".trust").unwrap_or(stem);
-    p.set_file_name(format!("{clean}.trust.lock"));
-    p
-}
-
-fn default_key_path() -> PathBuf {
-    if let Ok(explicit) = env::var("AIRAIL_KEY_FILE") {
-        if !explicit.trim().is_empty() {
-            return PathBuf::from(explicit);
+    match args[0].as_str() {
+        "check" => cmd_check(&args[1..]),
+        "view" => cmd_view(&args[1..]),
+        "plan" => cmd_plan(&args[1..]),
+        "build" => cmd_build(&args[1..]),
+        "diff" => cmd_diff(&args[1..]),
+        "baseline" => cmd_baseline(&args[1..]),
+        "help" | "-h" | "--help" => print_usage(),
+        other => {
+            eprintln!("rail: unknown subcommand '{other}'");
+            print_usage();
+            process::exit(2);
         }
     }
-    let home = env::var("HOME").unwrap_or_else(|_| ".".to_string());
-    PathBuf::from(home).join(".config/airail/operator.key")
 }
 
-fn default_audit_path(workflow: &str) -> PathBuf {
-    let home = env::var("HOME").unwrap_or_else(|_| ".".to_string());
-    let safe_wf: String = workflow
-        .chars()
-        .map(|c| if c.is_ascii_alphanumeric() || c == '-' || c == '_' { c } else { '_' })
-        .collect();
-    // Stored inside ~/.config/airail/audit/ which is unconditionally kernel-sealed from all sandboxes
-    PathBuf::from(home)
-        .join(".config/airail/audit")
-        .join(format!("{safe_wf}-{}.jsonl", std::process::id()))
-}
-
-fn find_flag(args: &[String], start_idx: usize, flag: &str) -> Option<String> {
-    let mut i = start_idx;
-    while i + 1 < args.len() {
-        if args[i] == "--" {
-            break;
-        }
-        if args[i] == flag {
-            return Some(args[i + 1].clone());
-        }
-        i += 1;
-    }
-    None
-}
-
-fn has_flag(args: &[String], start_idx: usize, flag: &str) -> bool {
-    for a in &args[start_idx..] {
-        if a == "--" {
-            break;
-        }
-        if a == flag {
-            return true;
-        }
-    }
-    false
-}
-
-fn default_ambient_trust_path() -> PathBuf {
-    let home = env::var("HOME").unwrap_or_else(|_| ".".to_string());
-    PathBuf::from(home).join(".config/airail/mothership.ambient.trust.toml")
-}
-
-fn usage() {
+fn print_usage() {
     eprintln!(
-        "airail v0.3 — Outer Fortress Sandbox, Ed25519 Trust Ratchet, Egress/LLM Proxy & Audit Flight Recorder\n\
-         Usage:\n\
-         \x20 airail ensure-ready [--trust file] [--key-file path]                     Zero-config first-boot setup (auto keygen + signed ambient trust.toml)\n\
-         \x20 airail keygen       [--signer name] [--key-file path]                    Generate Ed25519 operator keypair (0600 outside repos)\n\
-         \x20 airail sign         <trust.toml> [--lock file] [--root dir] [--key-file] Sign Ed25519 trust.lock (sealing protected_files)\n\
-         \x20 airail check        <trust.toml> [--lock file] [--root dir] [--pubkey k] Fail-closed Ed25519 lock & protected_files verification\n\
-         \x20 airail run          --trust <trust.toml> [--lock f] [--root d] [--audit-log f] [--allow-unsigned] -- <cmd> [args...]\n\
-         \x20 airail test-walls   <trust.toml>                                         Run 10 live macOS kernel + egress proxy + audit probes\n\
-         \x20 airail verify-audit <audit.jsonl>                                        Cryptographically verify tamper-evident AI audit log\n\
-         \x20 airail audit        <dir>                                                Measure calibrated bar flags over *.pages.json\n\
-         \x20 airail dev          <trust.toml> [--port 4180] [--key-file path]         Launch authenticated Ed25519 Approvals Sidecar UI"
+        "Air Rail (`rail`) v0.2\n\
+Usage:\n\
+  rail check    <file.rail> [--ui <ui.manifest.json>...] [--machine <machine.manifest.json>...] [--host-schema <host.schema.json>] [--workspace <cargo_dir> | --evidence <workspace.evidence.v1.json>] [--baseline <rail.baseline.json>] [--base-baseline <base.json> | --git-base-baseline <ref:path>]\n\
+  rail view     <file.rail>\n\
+  rail plan     <file.rail> --out <topology.v1.json>\n\
+  rail build    <file.rail> --out <dir> [--ui ...] [--machine ...] [--host-schema ...] [--workspace ... | --evidence ...]\n\
+  rail diff     --git-base <ref:path> <file.rail> | rail diff <base.rail> <head.rail>\n\
+  rail baseline init  <file.rail> [check flags...] --out <rail.baseline.json>\n\
+  rail baseline prune <file.rail> [check flags...] --baseline <rail.baseline.json>"
     );
 }
 
-fn resolve_trusted_pubkeys(
-    args: &[String],
-    start_idx: usize,
-    manifest: &TrustManifest,
-) -> Result<Vec<OperatorPubkey>, String> {
-    let mut keys = manifest.parsed_operator_pubkeys()?;
-    if let Some(pk_str) = find_flag(args, start_idx, "--pubkey") {
-        let pk = OperatorPubkey::parse(&pk_str)?;
-        if !keys.iter().any(|k| k == &pk) {
-            keys.push(pk);
-        }
-    }
-    if keys.is_empty() {
-        let key_path = find_flag(args, start_idx, "--key-file")
-            .map(PathBuf::from)
-            .unwrap_or_else(default_key_path);
-        if key_path.exists() {
-            if let Ok(kp) = OperatorKeypair::load_from_file(&key_path) {
-                keys.push(kp.pubkey());
-            }
-        }
-    }
-    Ok(keys)
+fn load_rail(path: &str) -> (airail_core::ast::RailFile, String) {
+    let src = fs::read_to_string(path).unwrap_or_else(|e| {
+        eprintln!("rail: failed to read '{path}': {e}");
+        process::exit(1);
+    });
+    let rail = parser::parse_rail(&src).unwrap_or_else(|e| {
+        eprintln!("rail: parse error in '{path}': {e}");
+        process::exit(1);
+    });
+    (rail, src)
 }
 
-fn verify_manifest_and_lock(
-    toml_path: &Path,
-    lock_path: &Path,
-    root_dir: &Path,
-    args: &[String],
-    start_idx: usize,
-    allow_unsigned: bool,
-) -> Result<TrustManifest, (ExitCode, String)> {
-    let toml_src = fs::read_to_string(toml_path)
-        .map_err(|e| (ExitCode::from(1), format!("failed to read `{}`: {e}", toml_path.display())))?;
-    let manifest = TrustManifest::from_toml(&toml_src)
-        .map_err(|e| (ExitCode::from(1), format!("ERROR: {e}")))?;
-
-    if !lock_path.exists() {
-        if allow_unsigned {
-            eprintln!("WARNING: running UNSIGNED `{}` (--allow-unsigned enabled)", toml_path.display());
-            return Ok(manifest);
-        }
-        return Err((
-            ExitCode::from(4),
-            format!(
-                "FAIL-CLOSED: missing signed `{}`. Run `airail keygen` (once) and `airail sign {}`.",
-                lock_path.display(),
-                toml_path.display()
-            ),
-        ));
-    }
-
-    let lock_src = fs::read_to_string(lock_path)
-        .map_err(|e| (ExitCode::from(1), format!("failed to read `{}`: {e}", lock_path.display())))?;
-    let trusted_pubkeys = resolve_trusted_pubkeys(args, start_idx, &manifest)
-        .map_err(|e| (ExitCode::from(1), e))?;
-    let signed = TrustManifest::parse_lockfile_full(&lock_src, &trusted_pubkeys)
-        .map_err(|e| (ExitCode::from(4), format!("LOCKFILE ERROR ({}): {e}", lock_path.display())))?;
-
-    let prot_violations =
-        verify_protected_files(root_dir, &signed.protected_hashes, &manifest.protected_files);
-    if !prot_violations.is_empty() {
-        let mut msg = String::from("PROTECTED GUARD FILES — BLOCKED (operator Ed25519 re-sign required):\n");
-        for v in &prot_violations {
-            msg.push_str(&format!("  • {v}\n"));
-        }
-        return Err((ExitCode::from(3), msg));
-    }
-    if let RatchetVerdict::Widened(_) = manifest.diff_against(&signed.manifest) {
-        return Err((ExitCode::from(3), manifest.render_plain_english_diff(&signed.manifest)));
-    }
-    Ok(manifest)
-}
-
-fn main() -> ExitCode {
-    let args: Vec<String> = env::args().collect();
-    if args.len() < 2 {
-        usage();
-        return ExitCode::from(2);
-    }
-
-    match args[1].as_str() {
-        "ensure-ready" => {
-            let signer = find_flag(&args, 2, "--signer")
-                .or_else(|| env::var("USER").ok())
-                .unwrap_or_else(|| "operator".to_string());
-            let key_path = find_flag(&args, 2, "--key-file")
-                .map(PathBuf::from)
-                .unwrap_or_else(default_key_path);
-            let trust_path = find_flag(&args, 2, "--trust")
-                .map(PathBuf::from)
-                .unwrap_or_else(default_ambient_trust_path);
-            match ensure_ambient_files(&trust_path, &key_path, &signer) {
-                Ok((tp, lp)) => {
-                    println!("{}", tp.display());
-                    eprintln!("airail ready: trust={} lock={}", tp.display(), lp.display());
-                    ExitCode::SUCCESS
-                }
-                Err(e) => {
-                    eprintln!("error: {e}");
-                    ExitCode::from(1)
-                }
-            }
-        }
-
-        "keygen" => {
-            let signer = find_flag(&args, 2, "--signer").unwrap_or_else(|| "craig".to_string());
-            let key_path = find_flag(&args, 2, "--key-file")
-                .map(PathBuf::from)
-                .unwrap_or_else(default_key_path);
-            let kp = match OperatorKeypair::generate(&signer) {
-                Ok(k) => k,
-                Err(e) => { eprintln!("error: {e}"); return ExitCode::from(1); }
-            };
-            if let Err(e) = kp.save_to_file(&key_path) {
-                eprintln!("error: {e}");
-                return ExitCode::from(1);
-            }
-            println!("GENERATED Ed25519 operator keypair for `{signer}`:");
-            println!("  Private key (0600, keep outside repos): {}", key_path.display());
-            println!("  Public key  (pin in trust.toml):        {}", kp.pubkey().to_encoded());
-            println!("\nAdd to trust.toml:\n  operator_pubkeys = [\"{}\"]", kp.pubkey().to_encoded());
-            ExitCode::SUCCESS
-        }
-
-        "check" => {
-            if args.len() < 3 {
-                usage();
-                return ExitCode::from(2);
-            }
-            let toml_path = PathBuf::from(&args[2]);
-            let lock_path = find_flag(&args, 3, "--lock")
-                .map(PathBuf::from)
-                .unwrap_or_else(|| default_lock_path(&toml_path));
-            let root_dir = find_flag(&args, 3, "--root")
-                .map(PathBuf::from)
-                .unwrap_or_else(|| PathBuf::from("."));
-            let toml_src = match fs::read_to_string(&toml_path) {
-                Ok(s) => s,
-                Err(e) => { eprintln!("error: failed to read `{}`: {e}", toml_path.display()); return ExitCode::from(1); }
-            };
-            let manifest = match TrustManifest::from_toml(&toml_src) {
-                Ok(m) => m,
-                Err(e) => { eprintln!("ERROR: {e}"); return ExitCode::from(1); }
-            };
-            println!("{}\n", manifest.render_summary_card());
-
-            if !lock_path.exists() {
-                eprintln!(
-                    "LOCKFILE: UNSIGNED (missing `{}`). Fail-closed: run `airail sign {}` after reviewing.",
-                    lock_path.display(),
-                    toml_path.display()
-                );
-                return ExitCode::from(4);
-            }
-            let lock_src = match fs::read_to_string(&lock_path) {
-                Ok(s) => s,
-                Err(e) => { eprintln!("error: failed to read `{}`: {e}", lock_path.display()); return ExitCode::from(1); }
-            };
-            let trusted_pubkeys = match resolve_trusted_pubkeys(&args, 3, &manifest) {
-                Ok(k) => k,
-                Err(e) => { eprintln!("ERROR: {e}"); return ExitCode::from(1); }
-            };
-            let signed = match TrustManifest::parse_lockfile_full(&lock_src, &trusted_pubkeys) {
-                Ok(x) => x,
-                Err(e) => { eprintln!("LOCKFILE ERROR ({}): {e}", lock_path.display()); return ExitCode::from(4); }
-            };
-            print!("{}", manifest.render_plain_english_diff(&signed.manifest));
-            let prot_violations =
-                verify_protected_files(&root_dir, &signed.protected_hashes, &manifest.protected_files);
-            if !prot_violations.is_empty() {
-                println!("\nPROTECTED GUARD FILES — BLOCKED (operator Ed25519 re-sign required):");
-                for v in &prot_violations {
-                    println!("  • {v}");
-                }
-                return ExitCode::from(3);
-            } else if !signed.protected_hashes.is_empty() {
-                println!(
-                    "Protected guard files: {} file(s) verified intact (signed by `{}` · {}).",
-                    signed.protected_hashes.len(),
-                    signed.signer,
-                    &signed.pubkey.to_encoded()[..22]
-                );
-            }
-            match manifest.diff_against(&signed.manifest) {
-                RatchetVerdict::Widened(_) => ExitCode::from(3),
-                _ => ExitCode::SUCCESS,
-            }
-        }
-
-        "sign" => {
-            if args.len() < 3 {
-                usage();
-                return ExitCode::from(2);
-            }
-            let toml_path = PathBuf::from(&args[2]);
-            let lock_path = find_flag(&args, 3, "--lock")
-                .map(PathBuf::from)
-                .unwrap_or_else(|| default_lock_path(&toml_path));
-            let root_dir = find_flag(&args, 3, "--root")
-                .map(PathBuf::from)
-                .unwrap_or_else(|| PathBuf::from("."));
-            let key_path = find_flag(&args, 3, "--key-file")
-                .map(PathBuf::from)
-                .unwrap_or_else(default_key_path);
-
-            let kp = match OperatorKeypair::load_from_file(&key_path) {
-                Ok(k) => k,
-                Err(e) => {
-                    eprintln!(
-                        "ERROR loading operator key `{}`: {e}\nRun `airail keygen` first to create an Ed25519 operator key outside your repos.",
-                        key_path.display()
-                    );
-                    return ExitCode::from(1);
-                }
-            };
-            let toml_src = match fs::read_to_string(&toml_path) {
-                Ok(s) => s,
-                Err(e) => { eprintln!("error: failed to read `{}`: {e}", toml_path.display()); return ExitCode::from(1); }
-            };
-            let manifest = match TrustManifest::from_toml(&toml_src) {
-                Ok(m) => m,
-                Err(e) => { eprintln!("ERROR: {e}"); return ExitCode::from(1); }
-            };
-            let protected_hashes = match hash_protected_paths(&root_dir, &manifest.protected_files) {
-                Ok(h) => h,
-                Err(e) => { eprintln!("PROTECTED PATH ERROR: {e}"); return ExitCode::from(1); }
-            };
-            println!("{}\n", manifest.render_summary_card());
-            let lock = manifest.to_lockfile_with_protected(&protected_hashes, &kp);
-            if let Err(e) = fs::write(&lock_path, lock) {
-                eprintln!("error: failed to write `{}`: {e}", lock_path.display());
-                return ExitCode::from(1);
-            }
-            println!(
-                "SIGNED (Ed25519): wrote `{}` by `{}` ({}) · {} protected file(s) sealed · sha256:{}.",
-                lock_path.display(),
-                kp.signer_id(),
-                kp.pubkey().to_encoded(),
-                protected_hashes.len(),
-                &manifest.digest()[..12]
+fn collect_cargo_evidence(ws_dir: &Path) -> json::Json {
+    let manifest_path = ws_dir.join("Cargo.toml");
+    let output = Command::new("cargo")
+        .args([
+            "metadata",
+            "--no-deps",
+            "--format-version",
+            "1",
+            "--manifest-path",
+        ])
+        .arg(&manifest_path)
+        .output()
+        .unwrap_or_else(|e| {
+            eprintln!(
+                "rail: failed to run `cargo metadata` for '{}': {e}",
+                manifest_path.display()
             );
-            ExitCode::SUCCESS
-        }
+            process::exit(1);
+        });
+    if !output.status.success() {
+        eprintln!(
+            "rail: `cargo metadata` failed for '{}':\n{}",
+            manifest_path.display(),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        process::exit(1);
+    }
+    let raw = String::from_utf8_lossy(&output.stdout);
+    let meta = json::parse_json(&raw).unwrap_or_else(|e| {
+        eprintln!("rail: failed to parse `cargo metadata` JSON: {e}");
+        process::exit(1);
+    });
+    let ev_str = workspace::cargo_metadata_to_evidence_json(&meta).unwrap_or_else(|e| {
+        eprintln!("rail: failed to normalize `cargo metadata`: {e}");
+        process::exit(1);
+    });
+    json::parse_json(&ev_str).unwrap_or_else(|e| {
+        eprintln!("rail: internal error parsing normalized workspace evidence: {e}");
+        process::exit(1);
+    })
+}
 
-        "run" => {
-            let ambient = has_flag(&args, 2, "--ambient");
-            let toml_path = if let Some(trust_str) = find_flag(&args, 2, "--trust") {
-                PathBuf::from(trust_str)
-            } else if ambient {
-                let signer = env::var("USER").unwrap_or_else(|_| "operator".to_string());
-                let key_path = find_flag(&args, 2, "--key-file")
-                    .map(PathBuf::from)
-                    .unwrap_or_else(default_key_path);
-                let trust_path = default_ambient_trust_path();
-                match ensure_ambient_files(&trust_path, &key_path, &signer) {
-                    Ok((tp, _)) => tp,
-                    Err(e) => {
-                        eprintln!("AIR RAIL AMBIENT INIT FAILED: {e}");
-                        return ExitCode::from(1);
-                    }
-                }
-            } else {
-                eprintln!("error: `airail run` requires `--trust <trust.toml>` or `--ambient`");
-                usage();
-                return ExitCode::from(2);
-            };
-            let Some(sep_idx) = args.iter().position(|a| a == "--") else {
-                eprintln!("error: `airail run` requires `-- <cmd> [args...]`");
-                usage();
-                return ExitCode::from(2);
-            };
-            if sep_idx + 1 >= args.len() {
-                eprintln!("error: missing command after `--`");
-                return ExitCode::from(2);
-            }
-            let lock_path = find_flag(&args, 2, "--lock")
-                .map(PathBuf::from)
-                .unwrap_or_else(|| default_lock_path(&toml_path));
-            let root_dir = find_flag(&args, 2, "--root")
-                .map(PathBuf::from)
-                .unwrap_or_else(|| env::current_dir().unwrap_or_else(|_| PathBuf::from(".")));
-            let allow_unsigned = has_flag(&args, 2, "--allow-unsigned");
+struct ParsedCheckArgs {
+    rail_path: String,
+    ctx: checker::CheckContext,
+    baseline_path: Option<PathBuf>,
+    base_baseline_path: Option<PathBuf>,
+    git_base_baseline: Option<String>,
+    out_path: Option<PathBuf>,
+}
 
-            let manifest = match verify_manifest_and_lock(
-                &toml_path,
-                &lock_path,
-                &root_dir,
-                &args,
-                2,
-                allow_unsigned,
-            ) {
-                Ok(m) => m,
-                Err((code, msg)) => {
-                    eprintln!("{msg}");
-                    return code;
-                }
-            };
+fn parse_check_args(args: &[String], cmd_name: &str) -> ParsedCheckArgs {
+    let mut rail_path: Option<String> = None;
+    let mut ctx = checker::CheckContext::default();
+    let mut baseline_path: Option<PathBuf> = None;
+    let mut base_baseline_path: Option<PathBuf> = None;
+    let mut git_base_baseline: Option<String> = None;
+    let mut out_path: Option<PathBuf> = None;
+    let mut i = 0;
 
-            let audit_log_path = find_flag(&args, 2, "--audit-log")
-                .map(PathBuf::from)
-                .unwrap_or_else(|| default_audit_path(&manifest.workflow));
-
-            let domain_hold_mode = if has_flag(&args, 2, "--ask-domains") {
-                DomainHoldMode::NativeMacOsPrompt {
-                    timeout: std::time::Duration::from_secs(60),
-                }
-            } else {
-                DomainHoldMode::DenyImmediate
-            };
-
-            let opts = RunOptions {
-                work_dir: root_dir,
-                audit_log_path,
-                domain_hold_mode,
-                cmd: args[sep_idx + 1].clone(),
-                args: args[sep_idx + 2..].to_vec(),
-            };
-            match run_fenced_command(&manifest, &opts) {
-                Ok(code) => ExitCode::from((code & 0xff) as u8),
-                Err(e) => {
-                    eprintln!("AIR RAIL RUN FAILED: {e}");
-                    ExitCode::from(1)
-                }
+    while i < args.len() {
+        match args[i].as_str() {
+            "--workspace" => {
+                let p = args.get(i + 1).unwrap_or_else(|| {
+                    eprintln!("rail {cmd_name}: --workspace requires a Cargo workspace directory");
+                    process::exit(2);
+                });
+                ctx.workspace_evidence = Some(collect_cargo_evidence(Path::new(p)));
+                i += 2;
             }
-        }
-
-        "test-walls" => {
-            if args.len() < 3 {
-                usage();
-                return ExitCode::from(2);
+            "--evidence" => {
+                let p = args.get(i + 1).unwrap_or_else(|| {
+                    eprintln!("rail {cmd_name}: --evidence requires a JSON path");
+                    process::exit(2);
+                });
+                let raw = fs::read_to_string(p).unwrap_or_else(|e| {
+                    eprintln!("rail {cmd_name}: failed to read evidence '{p}': {e}");
+                    process::exit(1);
+                });
+                let j = json::parse_json(&raw).unwrap_or_else(|e| {
+                    eprintln!("rail {cmd_name}: invalid JSON in '{p}': {e}");
+                    process::exit(1);
+                });
+                ctx.workspace_evidence = Some(j);
+                i += 2;
             }
-            let toml_path = PathBuf::from(&args[2]);
-            let toml_src = match fs::read_to_string(&toml_path) {
-                Ok(s) => s,
-                Err(e) => { eprintln!("error: failed to read `{}`: {e}", toml_path.display()); return ExitCode::from(1); }
-            };
-            let manifest = match TrustManifest::from_toml(&toml_src) {
-                Ok(m) => m,
-                Err(e) => { eprintln!("ERROR: {e}"); return ExitCode::from(1); }
-            };
-            match airail_fence::run_live_wall_tests(&manifest) {
-                Ok(true) => ExitCode::SUCCESS,
-                Ok(false) => ExitCode::from(1),
-                Err(e) => { eprintln!("error: {e}"); ExitCode::from(1) }
+            "--ui" => {
+                let p = args.get(i + 1).unwrap_or_else(|| {
+                    eprintln!("rail {cmd_name}: --ui requires a path");
+                    process::exit(2);
+                });
+                let raw = fs::read_to_string(p).unwrap_or_else(|e| {
+                    eprintln!("rail {cmd_name}: failed to read ui manifest '{p}': {e}");
+                    process::exit(1);
+                });
+                let j = json::parse_json(&raw).unwrap_or_else(|e| {
+                    eprintln!("rail {cmd_name}: invalid JSON in '{p}': {e}");
+                    process::exit(1);
+                });
+                ctx.ui_manifests.push(j);
+                i += 2;
             }
-        }
-
-        "verify-audit" => {
-            if args.len() < 3 {
-                usage();
-                return ExitCode::from(2);
+            "--machine" => {
+                let p = args.get(i + 1).unwrap_or_else(|| {
+                    eprintln!("rail {cmd_name}: --machine requires a path");
+                    process::exit(2);
+                });
+                let raw = fs::read_to_string(p).unwrap_or_else(|e| {
+                    eprintln!("rail {cmd_name}: failed to read machine manifest '{p}': {e}");
+                    process::exit(1);
+                });
+                let j = json::parse_json(&raw).unwrap_or_else(|e| {
+                    eprintln!("rail {cmd_name}: invalid JSON in '{p}': {e}");
+                    process::exit(1);
+                });
+                ctx.machine_manifests.push(j);
+                i += 2;
             }
-            let path = PathBuf::from(&args[2]);
-            match verify_audit_chain(&path) {
-                Ok((count, tip)) => {
-                    println!(
-                        "AUDIT CHAIN VERIFIED: `{}` · {count} entries intact · tip=sha256:{}",
-                        path.display(),
-                        &tip[..16]
-                    );
-                    ExitCode::SUCCESS
-                }
-                Err(e) => {
-                    eprintln!("AUDIT VERIFICATION FAILED: {e}");
-                    ExitCode::from(4)
-                }
+            "--host-schema" => {
+                let p = args.get(i + 1).unwrap_or_else(|| {
+                    eprintln!("rail {cmd_name}: --host-schema requires a path");
+                    process::exit(2);
+                });
+                let raw = fs::read_to_string(p).unwrap_or_else(|e| {
+                    eprintln!("rail {cmd_name}: failed to read host schema '{p}': {e}");
+                    process::exit(1);
+                });
+                let j = json::parse_json(&raw).unwrap_or_else(|e| {
+                    eprintln!("rail {cmd_name}: invalid JSON in '{p}': {e}");
+                    process::exit(1);
+                });
+                ctx.host_schema = Some(j);
+                i += 2;
             }
-        }
-
-        "audit" => {
-            if args.len() < 3 {
-                usage();
-                return ExitCode::from(2);
+            "--baseline" => {
+                let p = args.get(i + 1).unwrap_or_else(|| {
+                    eprintln!("rail {cmd_name}: --baseline requires a path");
+                    process::exit(2);
+                });
+                baseline_path = Some(PathBuf::from(p));
+                i += 2;
             }
-            let dir = Path::new(&args[2]);
-            let mut entries: Vec<_> = match fs::read_dir(dir) {
-                Ok(rd) => rd
-                    .filter_map(|e| e.ok().map(|e| e.path()))
-                    .filter(|p| p.file_name().and_then(|n| n.to_str()).is_some_and(|n| n.ends_with(".pages.json")))
-                    .collect(),
-                Err(e) => { eprintln!("error: failed to read dir `{}`: {e}", dir.display()); return ExitCode::from(1); }
-            };
-            entries.sort();
-
-            let mut real_sites = 0usize;
-            let mut real_pages = 0usize;
-            let mut flagged_pages = 0usize;
-            let mut by_rule: BTreeMap<&'static str, usize> = BTreeMap::new();
-            let mut samples = Vec::new();
-
-            for path in entries {
-                let Ok(raw) = fs::read_to_string(&path) else { continue };
-                let Ok(v) = serde_json::from_str::<serde_json::Value>(&raw) else { continue };
-                if v["made_up"].as_bool() == Some(true) {
-                    continue;
-                }
-                real_sites += 1;
-                let fname = path.file_name().unwrap().to_string_lossy().to_string();
-                let pages: Vec<&serde_json::Value> = match &v["pages"] {
-                    serde_json::Value::Array(a) => a.iter().collect(),
-                    serde_json::Value::Object(m) => m.values().collect(),
-                    _ => vec![],
-                };
-                for p in pages {
-                    real_pages += 1;
-                    let flags = bar::audit_broadsheet_page(&fname, p);
-                    if !flags.is_empty() {
-                        flagged_pages += 1;
-                        for f in flags {
-                            *by_rule.entry(f.rule).or_default() += 1;
-                            if samples.len() < 12 {
-                                samples.push(format!("  [{}] {}:{} -> {}", f.rule, f.site, f.page, f.detail));
-                            }
-                        }
-                    }
-                }
+            "--base-baseline" => {
+                let p = args.get(i + 1).unwrap_or_else(|| {
+                    eprintln!("rail {cmd_name}: --base-baseline requires a path");
+                    process::exit(2);
+                });
+                base_baseline_path = Some(PathBuf::from(p));
+                i += 2;
             }
-            let pct = if real_pages == 0 { 0.0 } else { (flagged_pages as f64 / real_pages as f64) * 100.0 };
-            println!("AIR RAIL CALIBRATED BAR AUDIT (`made_up = false` only)");
-            println!("  Real sites audited: {real_sites}");
-            println!("  Real pages audited: {real_pages}");
-            println!("  Pages flagged:      {flagged_pages} ({pct:.2}%)");
-            for (r, c) in &by_rule {
-                println!("    {r:22}: {c}");
+            "--git-base-baseline" => {
+                let p = args.get(i + 1).unwrap_or_else(|| {
+                    eprintln!("rail {cmd_name}: --git-base-baseline requires <ref:path>");
+                    process::exit(2);
+                });
+                git_base_baseline = Some(p.clone());
+                i += 2;
             }
-            if !samples.is_empty() {
-                println!("  Samples:");
-                for s in samples { println!("{s}"); }
+            "--out" => {
+                let p = args.get(i + 1).unwrap_or_else(|| {
+                    eprintln!("rail {cmd_name}: --out requires a path");
+                    process::exit(2);
+                });
+                out_path = Some(PathBuf::from(p));
+                i += 2;
             }
-            ExitCode::SUCCESS
-        }
-
-        "dev" => {
-            if args.len() < 3 {
-                usage();
-                return ExitCode::from(2);
+            other if other.starts_with("--") => {
+                eprintln!("rail {cmd_name}: unknown flag '{other}'");
+                process::exit(2);
             }
-            let toml_path = PathBuf::from(&args[2]);
-            let port: u16 = find_flag(&args, 3, "--port").and_then(|s| s.parse().ok()).unwrap_or(4180);
-            let key_path = find_flag(&args, 3, "--key-file")
-                .map(PathBuf::from)
-                .unwrap_or_else(default_key_path);
-            let kp = OperatorKeypair::load_from_file(&key_path)
-                .or_else(|_| OperatorKeypair::generate("sidecar-ephemeral"))
-                .expect("generate sidecar keypair");
-            let toml_src = match fs::read_to_string(&toml_path) {
-                Ok(s) => s,
-                Err(e) => { eprintln!("error: failed to read `{}`: {e}", toml_path.display()); return ExitCode::from(1); }
-            };
-            let manifest = match TrustManifest::from_toml(&toml_src) {
-                Ok(m) => m,
-                Err(e) => { eprintln!("ERROR: {e}"); return ExitCode::from(1); }
-            };
-            let file_name = toml_path.file_name().and_then(|s| s.to_str()).unwrap_or("trust.toml").to_string();
-            match airail_sidecar::serve(file_name, toml_src, manifest, kp, port) {
-                Ok(()) => ExitCode::SUCCESS,
-                Err(e) => { eprintln!("error: {e}"); ExitCode::from(1) }
+            other => {
+                rail_path = Some(other.to_string());
+                i += 1;
             }
         }
+    }
 
-        _ => {
-            usage();
-            ExitCode::from(2)
+    let rail_path = rail_path.unwrap_or_else(|| {
+        eprintln!("rail {cmd_name}: missing <file.rail>");
+        process::exit(2);
+    });
+
+    ParsedCheckArgs {
+        rail_path,
+        ctx,
+        baseline_path,
+        base_baseline_path,
+        git_base_baseline,
+        out_path,
+    }
+}
+
+fn load_baseline_file(p: &Path) -> Vec<baseline::BaselineEntry> {
+    let raw = fs::read_to_string(p).unwrap_or_else(|e| {
+        eprintln!("rail: failed to read baseline '{}': {e}", p.display());
+        process::exit(1);
+    });
+    let j = json::parse_json(&raw).unwrap_or_else(|e| {
+        eprintln!("rail: invalid JSON in baseline '{}': {e}", p.display());
+        process::exit(1);
+    });
+    baseline::parse_baseline_json(&j).unwrap_or_else(|e| {
+        eprintln!("rail: invalid baseline '{}': {e}", p.display());
+        process::exit(1);
+    })
+}
+
+fn cmd_check(args: &[String]) {
+    let parsed = parse_check_args(args, "check");
+    let (rail, _) = load_rail(&parsed.rail_path);
+    let mut report = checker::check_rail(&rail, &parsed.ctx);
+
+    if let Some(b1_path) = &parsed.baseline_path {
+        let b1 = load_baseline_file(b1_path);
+        let b0 = if let Some(b0_path) = &parsed.base_baseline_path {
+            Some(load_baseline_file(b0_path))
+        } else if let Some(git_spec) = &parsed.git_base_baseline {
+            let output = Command::new("git")
+                .args(["show", git_spec])
+                .output()
+                .unwrap_or_else(|e| {
+                    eprintln!("rail check: failed to invoke git show '{git_spec}': {e}");
+                    process::exit(1);
+                });
+            if !output.status.success() {
+                eprintln!(
+                    "rail check: git show '{git_spec}' failed: {}",
+                    String::from_utf8_lossy(&output.stderr)
+                );
+                process::exit(1);
+            }
+            let raw = String::from_utf8_lossy(&output.stdout);
+            let j = json::parse_json(&raw).unwrap_or_else(|e| {
+                eprintln!("rail check: invalid JSON in git base baseline '{git_spec}': {e}");
+                process::exit(1);
+            });
+            Some(baseline::parse_baseline_json(&j).unwrap_or_else(|e| {
+                eprintln!("rail check: invalid base baseline '{git_spec}': {e}");
+                process::exit(1);
+            }))
+        } else {
+            None
+        };
+        report = baseline::apply_baseline(report, &b1, b0.as_deref());
+    }
+
+    match report.outcome {
+        checker::CheckOutcome::Pass => {
+            println!(
+                "rail check: PASS ({}, mode: {}, {} organ(s), {} mount(s), {} always law(s))",
+                rail.name,
+                rail.mode.as_str(),
+                rail.organs.len(),
+                rail.mounts.len(),
+                rail.always.len()
+            );
+        }
+        checker::CheckOutcome::Incomplete => {
+            for d in &report.diagnostics {
+                eprintln!("{d}");
+            }
+            eprintln!("rail check: INCOMPLETE (required evidence unavailable in {} mode)", rail.mode.as_str());
+            process::exit(3);
+        }
+        checker::CheckOutcome::Fail => {
+            for d in &report.diagnostics {
+                eprintln!("{d}");
+            }
+            eprintln!("rail check: FAIL ({} diagnostic(s))", report.diagnostics.len());
+            process::exit(1);
+        }
+    }
+}
+
+fn cmd_view(args: &[String]) {
+    let path = args.first().unwrap_or_else(|| {
+        eprintln!("Usage: rail view <file.rail>");
+        process::exit(2);
+    });
+    let (rail, _) = load_rail(path);
+    print!("{}", view::render_view(&rail));
+}
+
+/// Emit ONLY the canonical target-agnostic `topology.v1.json` binding plan (never `trust.toml`),
+/// used for greenfield scaffolding before UI manifests exist. Still rejects any structural `FAIL` error.
+fn cmd_plan(args: &[String]) {
+    let parsed = parse_check_args(args, "plan");
+    let out_file = parsed.out_path.unwrap_or_else(|| PathBuf::from("topology.v1.json"));
+    let (rail, src) = load_rail(&parsed.rail_path);
+    let report = checker::check_rail(&rail, &parsed.ctx);
+    let errors: Vec<_> = report.errors().collect();
+    if !errors.is_empty() {
+        for d in errors {
+            eprintln!("{d}");
+        }
+        process::exit(1);
+    }
+    if let Some(parent) = out_file.parent()
+        && !parent.as_os_str().is_empty() {
+            let _ = fs::create_dir_all(parent);
+        }
+    fs::write(&out_file, emit::emit_topology_json(&rail, &src)).unwrap_or_else(|e| {
+        eprintln!("rail plan: failed to write '{}': {e}", out_file.display());
+        process::exit(1);
+    });
+    println!("rail plan: wrote canonical topology.v1.json to '{}'", out_file.display());
+}
+
+fn cmd_build(args: &[String]) {
+    let parsed = parse_check_args(args, "build");
+    let out_dir = parsed.out_path.unwrap_or_else(|| PathBuf::from("gen"));
+    let (rail, src) = load_rail(&parsed.rail_path);
+
+    // Run full check (fails on FAIL or INCOMPLETE in closed mode — no unverified build outputs!)
+    let report = checker::check_rail(&rail, &parsed.ctx);
+    match report.outcome {
+        checker::CheckOutcome::Pass => {}
+        checker::CheckOutcome::Incomplete => {
+            for d in &report.diagnostics {
+                eprintln!("{d}");
+            }
+            eprintln!("rail build: INCOMPLETE (supply required manifests/evidence before emitting artifacts in closed mode)");
+            process::exit(3);
+        }
+        checker::CheckOutcome::Fail => {
+            for d in &report.diagnostics {
+                eprintln!("{d}");
+            }
+            process::exit(1);
+        }
+    }
+
+    let trust_toml = match emit::emit_airlock_trust_toml(&rail, &src) {
+        Ok(t) => t,
+        Err(diags) => {
+            for d in &diags {
+                eprintln!("{d}");
+            }
+            process::exit(1);
+        }
+    };
+    let topo_json = emit::emit_topology_json(&rail, &src);
+
+    fs::create_dir_all(&out_dir).unwrap_or_else(|e| {
+        eprintln!("rail build: failed to create '{}': {e}", out_dir.display());
+        process::exit(1);
+    });
+    fs::write(out_dir.join("trust.toml"), trust_toml).unwrap();
+    fs::write(out_dir.join("topology.v1.json"), topo_json).unwrap();
+    println!(
+        "rail build: wrote canonical trust.toml & topology.v1.json for '{}' to '{}'",
+        rail.name,
+        out_dir.display()
+    );
+}
+
+fn cmd_diff(args: &[String]) {
+    let (base_src, head_path) = if args.first().map(String::as_str) == Some("--git-base") {
+        let git_spec = args.get(1).unwrap_or_else(|| {
+            eprintln!("Usage: rail diff --git-base <ref:path> <head.rail>");
+            process::exit(2);
+        });
+        let head = args.get(2).unwrap_or_else(|| {
+            eprintln!("Usage: rail diff --git-base <ref:path> <head.rail>");
+            process::exit(2);
+        });
+        let output = Command::new("git")
+            .args(["show", git_spec])
+            .output()
+            .unwrap_or_else(|e| {
+                eprintln!("rail diff: failed to invoke git show '{git_spec}': {e}");
+                process::exit(1);
+            });
+        if !output.status.success() {
+            eprintln!(
+                "rail diff: git show '{git_spec}' failed: {}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+            process::exit(1);
+        }
+        (String::from_utf8_lossy(&output.stdout).into_owned(), head.as_str())
+    } else if args.len() >= 2 {
+        let b = fs::read_to_string(&args[0]).unwrap_or_else(|e| {
+            eprintln!("rail diff: failed to read base '{}': {e}", args[0]);
+            process::exit(1);
+        });
+        (b, args[1].as_str())
+    } else {
+        eprintln!("Usage: rail diff --git-base <ref:path> <head.rail> | rail diff <base.rail> <head.rail>");
+        process::exit(2);
+    };
+
+    let base_rail = parser::parse_rail(&base_src).unwrap_or_else(|e| {
+        eprintln!("rail diff: base parse error: {e}");
+        process::exit(1);
+    });
+    let (head_rail, _) = load_rail(head_path);
+    let findings = diff::semantic_diff(&base_rail, &head_rail);
+    if findings.is_empty() {
+        println!("rail diff: OK (no capability widenings or invariant regressions)");
+    } else {
+        for f in &findings {
+            eprintln!("BLOCKED {f}");
+        }
+        process::exit(1);
+    }
+}
+
+fn cmd_baseline(args: &[String]) {
+    let Some(sub) = args.first().map(String::as_str) else {
+        eprintln!("Usage: rail baseline init|prune <file.rail> ...");
+        process::exit(2);
+    };
+    let parsed = parse_check_args(&args[1..], &format!("baseline {sub}"));
+    let (rail, _) = load_rail(&parsed.rail_path);
+    let report = checker::check_rail(&rail, &parsed.ctx);
+
+    if report.diagnostics.iter().any(|d| d.severity == checker::Severity::Incomplete) {
+        for d in &report.diagnostics {
+            eprintln!("{d}");
+        }
+        eprintln!("rail baseline {sub}: INCOMPLETE (cannot initialize or prune baseline with missing evidence)");
+        process::exit(3);
+    }
+
+    match sub {
+        "init" => {
+            let out = parsed.out_path.unwrap_or_else(|| PathBuf::from("rail.baseline.json"));
+            let mut entries = Vec::new();
+            let mut ineligible = Vec::new();
+            for d in &report.diagnostics {
+                if baseline::is_baseline_eligible(d.code) {
+                    entries.push(baseline::BaselineEntry::from_diag(d));
+                } else {
+                    ineligible.push(d);
+                }
+            }
+            if !ineligible.is_empty() {
+                for d in ineligible {
+                    eprintln!("INELIGIBLE {d}");
+                }
+                eprintln!("rail baseline init: refused to baseline non-debt security/manifest errors");
+                process::exit(1);
+            }
+            fs::write(&out, baseline::serialize_baseline_json(&entries)).unwrap();
+            println!(
+                "rail baseline init: wrote {} eligible debt entry(s) to '{}'",
+                entries.len(),
+                out.display()
+            );
+        }
+        "prune" => {
+            let b_path = parsed.baseline_path.unwrap_or_else(|| {
+                eprintln!("rail baseline prune: requires --baseline <rail.baseline.json>");
+                process::exit(2);
+            });
+            let current = load_baseline_file(&b_path);
+            let pruned = baseline::prune_baseline(&report, &current).unwrap_or_else(|e| {
+                eprintln!("rail baseline prune: {e}");
+                process::exit(1);
+            });
+            let removed = current.len().saturating_sub(pruned.len());
+            fs::write(&b_path, baseline::serialize_baseline_json(&pruned)).unwrap();
+            println!(
+                "rail baseline prune: removed {removed} resolved entry(s); {} remaining in '{}'",
+                pruned.len(),
+                b_path.display()
+            );
+        }
+        other => {
+            eprintln!("rail baseline: unknown action '{other}' (expected init | prune)");
+            process::exit(2);
         }
     }
 }

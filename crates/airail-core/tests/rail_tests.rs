@@ -1,0 +1,420 @@
+use airail_core::{baseline, checker, diff, emit, json, parser, view, workspace};
+
+#[test]
+fn astra_falsification_1_closed_mode_missing_manifests_is_incomplete_not_pass() {
+    let src = include_str!("../../../examples/receipt_tracker.rail");
+    let rail = parser::parse_rail(src).expect("receipt_tracker.rail should parse");
+
+    // Supplying NO ui/machine/host manifests MUST return INCOMPLETE (never PASS!)
+    let report = checker::check_rail(&rail, &checker::CheckContext::default());
+    assert_eq!(report.outcome, checker::CheckOutcome::Incomplete, "{:?}", report.diagnostics);
+    let codes: Vec<&str> = report.diagnostics.iter().map(|d| d.code).collect();
+    assert!(codes.contains(&"RAIL-INCOMPLETE-UI"), "codes: {codes:?}");
+    assert!(codes.contains(&"RAIL-INCOMPLETE-MACHINE"), "codes: {codes:?}");
+    assert!(codes.contains(&"RAIL-INCOMPLETE-HOST-SCHEMA"), "codes: {codes:?}");
+}
+
+#[test]
+fn astra_falsification_2_spend_period_change_blocks_diff_and_changes_trust_toml() {
+    let day_src = r#"
+rail app (version: v1, host: "mothership/v1", mode: closed) {
+  cap {
+    llm parse (max: $0.25/day, tools: none)
+  }
+}
+"#;
+    let hour_src = r#"
+rail app (version: v1, host: "mothership/v1", mode: closed) {
+  cap {
+    llm parse (max: $0.25/hour, tools: none)
+  }
+}
+"#;
+    let base = parser::parse_rail(day_src).unwrap();
+    let head = parser::parse_rail(hour_src).unwrap();
+
+    // 1. Semantic diff MUST catch $0.25/day -> $0.25/hour (24x spend rate increase)
+    let findings = diff::semantic_diff(&base, &head);
+    assert!(
+        findings.iter().any(|f| f.category == "budget"),
+        "expected budget widening finding, got: {findings:?}"
+    );
+
+    // 2. Emitted trust.toml MUST reflect the 24x difference (250_000 vs 6_000_000)
+    let trust_day = emit::emit_airlock_trust_toml(&base, day_src).unwrap();
+    let trust_hour = emit::emit_airlock_trust_toml(&head, hour_src).unwrap();
+    assert!(trust_day.contains("max_budget_micro_usd = 250000"), "{trust_day}");
+    assert!(trust_hour.contains("max_budget_micro_usd = 6000000"), "{trust_hour}");
+    assert_ne!(trust_day, trust_hour);
+
+    // 3. Unknown period MUST refuse silent drop
+    let bad_period = r#"
+rail app (version: v1, host: "mothership/v1", mode: closed) {
+  cap { llm parse (max: $0.25/fortnight, tools: none) }
+}
+"#;
+    let bad_rail = parser::parse_rail(bad_period).unwrap();
+    let err = emit::emit_airlock_trust_toml(&bad_rail, bad_period).unwrap_err();
+    assert!(
+        err.iter().any(|d| d.code == "RAIL-POLICY-UNSUPPORTED-PERIOD"),
+        "expected unsupported period error, got: {err:?}"
+    );
+}
+
+#[test]
+fn astra_falsification_3_unexecuted_expect_and_runtime_temporal_ops_are_rejected_at_parse() {
+    let with_expect = r#"
+rail app (version: v1, mode: closed) {
+  expect "fake test" { send go assert ok == true }
+}
+"#;
+    let err = parser::parse_rail(with_expect).unwrap_err();
+    assert!(err.contains("expect"), "unexpected error: {err}");
+
+    let with_temporal = r#"
+rail app (version: v1, mode: closed) {
+  always "runtime trace" { saveReceipt => since(confirming, idle) }
+}
+"#;
+    let err2 = parser::parse_rail(with_temporal).unwrap_err();
+    assert!(err2.contains("temporal"), "unexpected error: {err2}");
+
+    let with_forall = r#"
+rail app (version: v1, mode: closed) {
+  always "runtime quant" { forall x in rows: x.ok == true }
+}
+"#;
+    let err3 = parser::parse_rail(with_forall).unwrap_err();
+    assert!(err3.contains("forall"), "unexpected error: {err3}");
+}
+
+#[test]
+fn policy_compilation_blocks_lethal_trifecta_and_wildcard_domains() {
+    let trifecta = r#"
+rail risky (version: v1, host: "mothership/v1", mode: closed) {
+  cap {
+    http fetch (allow: ["api.example.com"])
+    taint untrusted: [fetch.body]
+    classify secret: [vault.key]
+  }
+}
+"#;
+    let rail = parser::parse_rail(trifecta).unwrap();
+    let err = emit::emit_airlock_trust_toml(&rail, trifecta).unwrap_err();
+    assert!(
+        err.iter().any(|d| d.code == "RAIL-POLICY-LETHAL-TRIFECTA"),
+        "expected lethal trifecta error, got: {err:?}"
+    );
+
+    let wildcard = r#"
+rail wild (version: v1, host: "mothership/v1", mode: closed) {
+  cap {
+    http fetch (allow: ["*.example.com"])
+  }
+}
+"#;
+    let w_rail = parser::parse_rail(wildcard).unwrap();
+    let w_err = emit::emit_airlock_trust_toml(&w_rail, wildcard).unwrap_err();
+    assert!(
+        w_err.iter().any(|d| d.code == "RAIL-POLICY-WILDCARD-DOMAIN"),
+        "expected wildcard domain error, got: {w_err:?}"
+    );
+}
+
+#[test]
+fn catches_upward_layer_dev_leak_secret_ui_dead_control_and_cycle() {
+    let bad = r#"
+rail bad_app (version: v1, host: "mothership/v1", mode: closed) {
+  layers [base, service]
+  cap {
+    store sqlite (table: notes)
+    classify secret: [auth.token]
+  }
+  organ a (layer: base, allow: [b, tool_dev])
+  organ b (layer: service, allow: [a])
+  dev organ tool_dev (allow: [])
+  mount App to ctx.flow {
+    variant phase <- ui.phase
+    slot leak <- ui.token
+    on saveBtn.click -> saveClicked
+  }
+  routes (mode: durable) {
+    on a.ev -> b (dedupe: id)
+    on b.ev -> a (dedupe: id)
+  }
+  always "vacuous" { true }
+}
+"#;
+    let rail = parser::parse_rail(bad).expect("bad_app should parse");
+    let ui = json::parse_json(r#"{
+      "schema": "ui.manifest.v1",
+      "components": {
+        "App": {
+          "variants": { "phase": ["idle"] },
+          "slots": ["leak"],
+          "inputs": [],
+          "nodes": { "saveBtn": "button", "unusedDeleteBtn": "button" }
+        }
+      }
+    }"#).unwrap();
+    let mach = json::parse_json(r#"{
+      "schema": "machine.manifest.v1",
+      "context": "ctx",
+      "in_facts": [{ "name": "saveClicked", "fields": {} }],
+      "machines": { "flow": { "states": ["idle", "saving"], "legal_inputs_by_state": {} } },
+      "views": { "ui": { "pub": true, "type": "View", "fields": { "phase": "string", "token": "string" } } }
+    }"#).unwrap();
+    let host = json::parse_json(include_str!("../../../examples/hosts/mothership.schema.json")).unwrap();
+    let ws = json::parse_json(r#"{
+      "schema": "workspace.evidence.v1",
+      "ecosystem": "cargo",
+      "packages": [
+        { "name": "a", "path": "a", "prod_deps": ["b", "tool_dev"], "dev_deps": [], "external_deps": [] },
+        { "name": "b", "path": "b", "prod_deps": ["a"], "dev_deps": [], "external_deps": [] },
+        { "name": "tool_dev", "path": "tool_dev", "prod_deps": [], "dev_deps": [], "external_deps": [] }
+      ]
+    }"#).unwrap();
+    let ctx = checker::CheckContext {
+        ui_manifests: vec![ui],
+        machine_manifests: vec![mach],
+        host_schema: Some(host),
+        workspace_evidence: Some(ws),
+    };
+    let report = checker::check_rail(&rail, &ctx);
+    assert_eq!(report.outcome, checker::CheckOutcome::Fail);
+    let codes: Vec<&str> = report.diagnostics.iter().map(|d| d.code).collect();
+    assert!(codes.contains(&"RAIL-LAYER-UPWARD"), "codes: {codes:?}");
+    assert!(codes.contains(&"RAIL-DEV-LEAK"), "codes: {codes:?}");
+    assert!(codes.contains(&"RAIL-ORG-CYCLE"), "codes: {codes:?}");
+    assert!(codes.contains(&"RAIL-STORE-SCOPE"), "codes: {codes:?}");
+    assert!(codes.contains(&"RAIL-SECRET-UI"), "codes: {codes:?}");
+    assert!(codes.contains(&"RAIL-MOUNT-EXHAUSTIVE"), "codes: {codes:?}");
+    assert!(codes.contains(&"RAIL-DEAD-CONTROL"), "codes: {codes:?}");
+    assert!(codes.contains(&"RAIL-CASCADE-CYCLE"), "codes: {codes:?}");
+    assert!(codes.contains(&"RAIL-VACUOUS-LAW"), "codes: {codes:?}");
+}
+
+#[test]
+fn semantic_diff_ratchet_catches_all_authority_widenings() {
+    let base_src = r#"
+rail app (version: v1, host: "mothership/v1", mode: closed) {
+  layers [base, service]
+  cap {
+    llm parse (max: $0.25/day, tools: none)
+    http hook (allow: ["safe.example.com"], irreversible: true)
+    store sqlite (table: receipts, scope: owner(user_id))
+    limits (max_step_ms: 50)
+    taint untrusted: [parse.rawText]
+  }
+  organ a (layer: base, allow: [], consistency: strong)
+  organ b (layer: service, allow: [a])
+  routes (mode: durable) {
+    on a.done -> b (dedupe: id) taint block
+  }
+  always "never overspend" { spent <= cap }
+}
+"#;
+    let head_src = r#"
+rail app (version: v1, host: "mothership/v1", mode: advisory) {
+  layers [base, service]
+  cap {
+    llm parse (max: $0.25/hour, tools: all)
+    http hook (allow: ["safe.example.com", "evil.example.com"], irreversible: false)
+    store sqlite (table: receipts, scope: public_read)
+    limits (max_step_ms: 500)
+  }
+  organ a (layer: base, allow: [b], reaches: [network], consistency: eventual(5s))
+  organ b (layer: service, allow: [a])
+  routes (mode: durable) {
+    on a.done -> b taint propagate
+  }
+}
+"#;
+    let base = parser::parse_rail(base_src).unwrap();
+    let head = parser::parse_rail(head_src).unwrap();
+    let findings = diff::semantic_diff(&base, &head);
+    let cats: Vec<&str> = findings.iter().map(|f| f.category).collect();
+    for expected in [
+        "mode",
+        "budget",
+        "tools",
+        "egress",
+        "irreversible",
+        "scope",
+        "limits",
+        "taint",
+        "allow",
+        "reaches",
+        "consistency",
+        "route_taint",
+        "route_idempotency",
+        "always",
+    ] {
+        assert!(cats.contains(&expected), "missing '{expected}' in {findings:?}");
+    }
+}
+
+#[test]
+fn sidecar_baseline_enforces_shrinking_ratchet_and_rejects_security_or_incomplete() {
+    let rail_src = r#"
+rail debt_app (version: v1, mode: ratchet) {
+  layers [base, service]
+  organ a (layer: base, allow: [])
+  organ b (layer: service, allow: [a])
+}
+"#;
+    let rail = parser::parse_rail(rail_src).unwrap();
+
+    // Workspace with 1 forbidden edge: a -> b
+    let ws_bad = json::parse_json(r#"{
+      "schema": "workspace.evidence.v1",
+      "ecosystem": "cargo",
+      "packages": [
+        { "name": "a", "path": "a", "prod_deps": ["b"], "dev_deps": [], "external_deps": [] },
+        { "name": "b", "path": "b", "prod_deps": ["a"], "dev_deps": [], "external_deps": [] }
+      ]
+    }"#).unwrap();
+
+    let ctx_bad = checker::CheckContext {
+        workspace_evidence: Some(ws_bad),
+        ..Default::default()
+    };
+    let raw_report = checker::check_rail(&rail, &ctx_bad);
+    assert_eq!(raw_report.outcome, checker::CheckOutcome::Fail);
+
+    let b0: Vec<baseline::BaselineEntry> = raw_report
+        .diagnostics
+        .iter()
+        .map(baseline::BaselineEntry::from_diag)
+        .collect();
+    assert_eq!(b0.len(), 1);
+
+    // 1. Existing listed violation passes when B1 == B0 == V1
+    let ok_report = baseline::apply_baseline(raw_report.clone(), &b0, Some(&b0));
+    assert_eq!(ok_report.outcome, checker::CheckOutcome::Pass, "{:?}", ok_report.diagnostics);
+
+    // 2. Fixed violation still listed in B1 MUST FAIL (RAIL-BASELINE-STALE)
+    let ws_fixed = json::parse_json(r#"{
+      "schema": "workspace.evidence.v1",
+      "ecosystem": "cargo",
+      "packages": [
+        { "name": "a", "path": "a", "prod_deps": [], "dev_deps": [], "external_deps": [] },
+        { "name": "b", "path": "b", "prod_deps": ["a"], "dev_deps": [], "external_deps": [] }
+      ]
+    }"#).unwrap();
+    let fixed_raw = checker::check_rail(
+        &rail,
+        &checker::CheckContext { workspace_evidence: Some(ws_fixed), ..Default::default() },
+    );
+    let stale_report = baseline::apply_baseline(fixed_raw.clone(), &b0, Some(&b0));
+    assert_eq!(stale_report.outcome, checker::CheckOutcome::Fail);
+    assert!(stale_report.diagnostics.iter().any(|d| d.code == "RAIL-BASELINE-STALE"));
+
+    // 3. Prune shrinks B1 to empty, then passes!
+    let pruned = baseline::prune_baseline(&fixed_raw, &b0).unwrap();
+    assert!(pruned.is_empty());
+    let clean_report = baseline::apply_baseline(fixed_raw, &pruned, Some(&b0));
+    assert_eq!(clean_report.outcome, checker::CheckOutcome::Pass);
+
+    // 4. Trading old violation for a new violation (B1 not subset of B0) MUST FAIL
+    let traded_b1 = vec![baseline::BaselineEntry {
+        rule: "RAIL-WS-EDGE-FORBIDDEN".into(),
+        subject: "a".into(),
+        target: "other".into(),
+        evidence: "ws:a:prod->other".into(),
+    }];
+    let traded = baseline::apply_baseline(raw_report, &traded_b1, Some(&b0));
+    assert_eq!(traded.outcome, checker::CheckOutcome::Fail);
+    assert!(traded.diagnostics.iter().any(|d| d.code == "RAIL-BASELINE-WIDENED"));
+
+    // 5. Missing evidence (INCOMPLETE) can NEVER be masked by baseline or pruned!
+    let incomplete_raw = checker::check_rail(&rail, &checker::CheckContext::default());
+    assert_eq!(incomplete_raw.outcome, checker::CheckOutcome::Incomplete);
+    let still_inc = baseline::apply_baseline(incomplete_raw.clone(), &b0, Some(&b0));
+    assert_eq!(still_inc.outcome, checker::CheckOutcome::Incomplete);
+    assert!(baseline::prune_baseline(&incomplete_raw, &b0).is_err());
+
+    // 6. Security rule in baseline MUST FAIL (RAIL-BASELINE-INELIGIBLE)
+    let bad_sec = vec![baseline::BaselineEntry {
+        rule: "RAIL-SECRET-UI".into(),
+        subject: "App".into(),
+        target: "auth.token".into(),
+        evidence: "mount:App:secret:auth.token".into(),
+    }];
+    let sec_rep = baseline::apply_baseline(
+        checker::CheckReport { outcome: checker::CheckOutcome::Pass, diagnostics: vec![] },
+        &bad_sec,
+        None,
+    );
+    assert_eq!(sec_rep.outcome, checker::CheckOutcome::Fail);
+    assert!(sec_rep.diagnostics.iter().any(|d| d.code == "RAIL-BASELINE-INELIGIBLE"));
+}
+
+#[test]
+fn parses_rootsignal_and_emits_canonical_topology_and_trust() {
+    let rs_src = include_str!("../../../examples/rootsignal.rail");
+    let rs = parser::parse_rail(rs_src).expect("rootsignal.rail should parse");
+    assert_eq!(rs.name, "rootsignal");
+    assert_eq!(rs.layers.len(), 7);
+    let outline = view::render_view(&rs);
+    assert!(outline.contains("rail rootsignal"));
+
+    let rt_src = include_str!("../../../examples/receipt_tracker.rail");
+    let rt = parser::parse_rail(rt_src).expect("receipt_tracker.rail should parse");
+    let trust = emit::emit_airlock_trust_toml(&rt, rt_src).expect("receipt_tracker trust.toml should emit");
+    assert!(trust.contains("max_budget_micro_usd = 250000"), "{trust}");
+    assert!(trust.contains("untrusted_inbound = true"), "{trust}");
+    assert!(trust.contains("private_data = true"), "{trust}");
+    assert!(trust.contains("allow_domains = []"), "{trust}");
+
+    let topo = emit::emit_topology_json(&rt, rt_src);
+    let parsed_topo = json::parse_json(&topo).expect("topology.v1.json must be valid JSON");
+    assert_eq!(parsed_topo.get("schema").and_then(json::Json::as_str), Some("topology.v1"));
+    assert!(parsed_topo.get("source_digest").and_then(json::Json::as_str).unwrap().starts_with("fnv1a64:"));
+}
+
+#[test]
+fn workspace_evidence_catches_dead_allow_edges() {
+    let src = r#"
+rail clean (version: v1, mode: closed) {
+  layers [base, service]
+  organ a (layer: base, allow: [])
+  organ b (layer: service, allow: [a])
+}
+"#;
+    let rail = parser::parse_rail(src).unwrap();
+    // b declares allow: [a], but b's real package does NOT depend on a -> RAIL-WS-DEAD-ALLOW!
+    let ev = json::parse_json(r#"{
+      "schema": "workspace.evidence.v1",
+      "ecosystem": "cargo",
+      "packages": [
+        { "name": "a", "path": "a", "prod_deps": [], "dev_deps": [], "external_deps": ["sqlx"] },
+        { "name": "b", "path": "b", "prod_deps": [], "dev_deps": [], "external_deps": [] }
+      ]
+    }"#).unwrap();
+    let diags = workspace::check_workspace_evidence(&rail, &ev);
+    assert!(diags.iter().any(|d| d.code == "RAIL-WS-DEAD-ALLOW"), "diags: {diags:?}");
+    assert!(diags.iter().any(|d| d.code == "RAIL-WS-REACHES-UNDECLARED"), "diags: {diags:?}");
+}
+
+#[test]
+fn static_always_laws_are_mechanically_evaluated_and_reject_undecidable_prose() {
+    let violated = r#"
+rail v (version: v1, host: "mothership/v1", mode: advisory) {
+  layers [base, api]
+  cap { llm p (max: $0.50/day) }
+  organ a (layer: base, allow: [], reaches: [database])
+  organ b (layer: api, allow: [a])
+  always "base never reaches database" { no_reach(base, database) }
+  always "spend stays tiny" { max_spend <= $0.10/day }
+  always "undecidable runtime prose" { outcome == ConfirmedEmpty }
+}
+"#;
+    let rail = parser::parse_rail(violated).unwrap();
+    let report = checker::check_rail(&rail, &checker::CheckContext::default());
+    assert_eq!(report.outcome, checker::CheckOutcome::Fail);
+    let violated_cnt = report.diagnostics.iter().filter(|d| d.code == "RAIL-LAW-VIOLATED").count();
+    let undecidable_cnt = report.diagnostics.iter().filter(|d| d.code == "RAIL-LAW-UNDECIDABLE").count();
+    assert_eq!(violated_cnt, 2, "diags: {:?}", report.diagnostics);
+    assert_eq!(undecidable_cnt, 1, "diags: {:?}", report.diagnostics);
+}

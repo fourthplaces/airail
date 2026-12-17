@@ -1,9 +1,7 @@
 [workspace]
 resolver = "2"
 members = [
-    "crates/airail-gate",
-    "crates/airail-fence",
-    "crates/airail-sidecar",
+    "crates/airail-core",
     "crates/airail-cli",
 ]
 

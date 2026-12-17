@@ -1,0 +1,7 @@
+{
+  "schema": "host.schema.v1",
+  "host": "omono/v1",
+  "capabilities": {
+    "store": { "supports_replicas": true }
+  }
+}

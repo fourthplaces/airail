@@ -3,14 +3,10 @@ name = "airail-cli"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
-description = "The `airail` CLI: check, sign, test-walls, audit, and dev."
 
 [[bin]]
-name = "airail"
+name = "rail"
 path = "src/main.rs"
 
 [dependencies]
-airail-gate = { path = "../airail-gate" }
-airail-fence = { path = "../airail-fence" }
-airail-sidecar = { path = "../airail-sidecar" }
-serde_json = "1"
+airail-core = { path = "../airail-core" }

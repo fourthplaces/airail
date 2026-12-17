@@ -1,0 +1,33 @@
+rail receipt_tracker (version: v1, host: "mothership/v1", mode: closed) {
+  cap {
+    llm      parseReceipt (max: $0.25/day, tools: none)
+    store    sqlite       (table: receipts, scope: owner(account_id), cas: rev)
+    limits   (max_step_ms: 50, max_payload_bytes: 65536, max_storage_mb: 25)
+    taint    untrusted:   [parseReceipt.rawText]
+    classify pii:         [receipts.merchant]
+  }
+
+  mount ReceiptApp to receipts.flow {
+    variant phase       <- ui.phase
+    variant overBudget  <- ui.overBudget
+    slot    budgetLabel <- ui.budgetLabel
+    list    receiptList <- ui.rows (key: id) as ReceiptRow
+    input   merchantIn  <- ui.draftMerchant, on change -> draftEdited
+    on      saveBtn.click   -> saveClicked
+    on      cancelBtn.click -> cancelClicked
+  }
+
+  routes (mode: durable) {
+    on receipts.receipt_saved -> [tax_summary, audit_ledger]
+      (dedupe: event_id, deadline: 30s)
+      map { sourceId: id, label: merchant, cents: amountCents, period: month }
+      taint propagate
+  }
+
+  always "untrusted receipt text never reaches irreversible sinks unapproved" {
+    tainted_by(parseReceipt.rawText, untrusted) => require_approval
+  }
+  always "daily spend cap stays within $0.50/day and zero lethal trifecta" {
+    max_spend <= $0.50/day and no_lethal_trifecta and secret_never_mounted
+  }
+}
