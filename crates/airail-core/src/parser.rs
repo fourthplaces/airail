@@ -652,14 +652,12 @@ impl Parser {
     fn parse_port_signal(&mut self, span: Span) -> Result<(String, String), String> {
         let full = self.parse_path_string()?;
         let Some((port, signal)) = full.split_once('.') else {
-            return Err(format!(
-                "{}:{}: expected `<port>.<signal>` after `on`, got '{full}'",
-                span.line, span.col
-            ));
+            // 1-segment encapsulated component signal: `on <signal> -> <fact>(...)`
+            return Ok((String::new(), full));
         };
         if signal.contains('.') {
             return Err(format!(
-                "{}:{}: expected `<port>.<signal>` (single dot), got '{full}'",
+                "{}:{}: expected `<signal>` or `<port>.<signal>`, got '{full}'",
                 span.line, span.col
             ));
         }

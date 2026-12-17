@@ -585,3 +585,116 @@ rail cyc (version: v1, mode: advisory) {
         assert!(parser::parse_rail(bad_kw).is_err(), "expected parse rejection for: {bad_kw}");
     }
 }
+
+#[test]
+fn encapsulated_signals_and_payload_typechecking() {
+    let ui_json = r#"{
+      "schema": "ui.manifest.v1",
+      "components": {
+        "SearchWorkbench": {
+          "ports": {
+            "query": { "kind": "prop" },
+            "rows": { "kind": "slot" },
+            "queryChanged": { "kind": "signal", "event": "input", "params": { "value": "string" }, "required": true },
+            "sortRequested": { "kind": "signal", "event": "press", "params": {}, "required": true }
+          },
+          "signals": {
+            "queryChanged": { "event": "input", "params": { "value": "string" } },
+            "sortRequested": { "event": "press", "params": {} }
+          }
+        },
+        "FolderRow": {
+          "ports": {
+            "label": { "kind": "prop" },
+            "toggled": { "kind": "signal", "event": "press", "params": {}, "required": true },
+            "renamed": { "kind": "signal", "event": "commit", "params": { "value": "string" }, "required": true }
+          },
+          "signals": {
+            "toggled": { "event": "press", "params": {} },
+            "renamed": { "event": "commit", "params": { "value": "string" } }
+          }
+        }
+      }
+    }"#;
+
+    let mach_json = r#"{
+      "schema": "machine.manifest.v1",
+      "context": "search",
+      "types": {
+        "Row": { "kind": "struct", "fields": { "id": "string", "label": "string", "depth": "u64" } }
+      },
+      "in_facts": [
+        { "name": "filterChanged", "fields": { "value": "string" } },
+        { "name": "sortToggled", "fields": {} },
+        { "name": "folderToggled", "fields": { "id": "string" } },
+        { "name": "rowRenamed", "fields": { "id": "string", "value": "string" } },
+        { "name": "countSet", "fields": { "value": "u64" } }
+      ],
+      "machines": { "flow": { "states": ["ready"] } },
+      "views": {
+        "draft": { "fields": { "query": "string" } },
+        "tree": { "fields": { "rows": "Row[]" } }
+      }
+    }"#;
+
+    let host_json = r#"{ "schema": "host.schema.v1", "host": "web", "capabilities": [] }"#;
+    let ui = json::parse_json(ui_json).unwrap();
+    let mach = json::parse_json(mach_json).unwrap();
+    let host = json::parse_json(host_json).unwrap();
+    let ctx = checker::CheckContext {
+        ui_manifests: vec![ui],
+        machine_manifests: vec![mach],
+        host_schema: Some(host),
+        workspace_evidence: None,
+    };
+
+    // Valid encapsulated 1-segment signals pass closed-mode check and emit encapsulated: true
+    let good_src = r#"
+rail encap_demo (version: v1, host: web, mode: closed) {
+  mount SearchWorkbench to search.flow {
+    query <- draft.query
+    on queryChanged -> filterChanged
+    on sortRequested -> sortToggled
+    each rows <- tree.rows (key: id) as FolderRow {
+      label <- row.label
+      on toggled -> folderToggled(row.id)
+      on renamed -> rowRenamed(row.id)
+    }
+  }
+}
+"#;
+    let rail = parser::parse_rail(good_src).unwrap();
+    let report = checker::check_rail(&rail, &ctx);
+    assert_eq!(report.outcome, checker::CheckOutcome::Pass, "{:?}", report.diagnostics);
+
+    let topo_str = emit::emit_topology_json(&rail, good_src);
+    assert!(topo_str.contains("\"encapsulated\": true"), "topology must mark encapsulated signals:\n{topo_str}");
+    assert!(topo_str.contains("\"port\": null, \"signal\": \"queryChanged\""), "topology:\n{topo_str}");
+
+    // Negative 1: Type mismatch (UI signal provides string `value`, machine fact expects u64 `value`)
+    let bad_ty = good_src.replace("on queryChanged -> filterChanged", "on queryChanged -> countSet");
+    let rep_ty = checker::check_rail(&parser::parse_rail(&bad_ty).unwrap(), &ctx);
+    assert!(
+        rep_ty.diagnostics.iter().any(|d| d.code == "RAIL-SIGNAL-PAYLOAD-MISMATCH"),
+        "expected RAIL-SIGNAL-PAYLOAD-MISMATCH, got {:?}",
+        rep_ty.diagnostics
+    );
+
+    // Negative 2: Missing required fact parameter (`folderToggled` requires `id: string`, omitted)
+    let missing_arg = good_src.replace("on toggled -> folderToggled(row.id)", "on toggled -> folderToggled");
+    let rep_miss = checker::check_rail(&parser::parse_rail(&missing_arg).unwrap(), &ctx);
+    assert!(
+        rep_miss.diagnostics.iter().any(|d| d.code == "RAIL-SIGNAL-PAYLOAD-MISMATCH"),
+        "expected missing-param RAIL-SIGNAL-PAYLOAD-MISMATCH, got {:?}",
+        rep_miss.diagnostics
+    );
+
+    // Negative 3: Undeclared signal name fails with RAIL-MOUNT-SIGNAL
+    let bad_sig = good_src.replace("on sortRequested -> sortToggled", "on doesNotExist -> sortToggled");
+    let rep_sig = checker::check_rail(&parser::parse_rail(&bad_sig).unwrap(), &ctx);
+    assert!(
+        rep_sig.diagnostics.iter().any(|d| d.code == "RAIL-MOUNT-SIGNAL"),
+        "expected RAIL-MOUNT-SIGNAL, got {:?}",
+        rep_sig.diagnostics
+    );
+}

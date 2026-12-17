@@ -525,7 +525,12 @@ fn check_mount_diff(base: &[MountBlock], head: &[MountBlock], findings: &mut Vec
             match item {
                 MountItem::Signal { port, signal, call, always_enabled, .. } => {
                     if !always_enabled {
-                        auto_disabled.insert(format!("{scope}:{port}.{signal}->{}", call.fact));
+                        let sig_id = if port.is_empty() {
+                            format!("{scope}:{signal}->{}", call.fact)
+                        } else {
+                            format!("{scope}:{port}.{signal}->{}", call.fact)
+                        };
+                        auto_disabled.insert(sig_id);
                     }
                 }
                 MountItem::Each { port, arms, .. } => {
@@ -533,10 +538,12 @@ fn check_mount_diff(base: &[MountBlock], head: &[MountBlock], findings: &mut Vec
                         let arm_scope = format!("{scope}#{port}/{}", arm.target);
                         for s in &arm.body.signals {
                             if !s.always_enabled {
-                                auto_disabled.insert(format!(
-                                    "{arm_scope}:{}.{}->{}",
-                                    s.port, s.signal, s.call.fact
-                                ));
+                                let sig_id = if s.port.is_empty() {
+                                    format!("{arm_scope}:{}->{}", s.signal, s.call.fact)
+                                } else {
+                                    format!("{arm_scope}:{}.{}->{}", s.port, s.signal, s.call.fact)
+                                };
+                                auto_disabled.insert(sig_id);
                             }
                         }
                     }
@@ -572,16 +579,23 @@ fn check_mount_diff(base: &[MountBlock], head: &[MountBlock], findings: &mut Vec
         for item in &m.items {
             match item {
                 MountItem::Signal { port, signal, call, always_enabled, .. } => {
-                    out.insert(format!("{scope}:{port}.{signal}->{}", call.fact), !*always_enabled);
+                    let sig_id = if port.is_empty() {
+                        format!("{scope}:{signal}->{}", call.fact)
+                    } else {
+                        format!("{scope}:{port}.{signal}->{}", call.fact)
+                    };
+                    out.insert(sig_id, !*always_enabled);
                 }
                 MountItem::Each { port, arms, .. } => {
                     for arm in arms {
                         let arm_scope = format!("{scope}#{port}/{}", arm.target);
                         for s in &arm.body.signals {
-                            out.insert(
-                                format!("{arm_scope}:{}.{}->{}", s.port, s.signal, s.call.fact),
-                                !s.always_enabled,
-                            );
+                            let sig_id = if s.port.is_empty() {
+                                format!("{arm_scope}:{}->{}", s.signal, s.call.fact)
+                            } else {
+                                format!("{arm_scope}:{}.{}->{}", s.port, s.signal, s.call.fact)
+                            };
+                            out.insert(sig_id, !s.always_enabled);
                         }
                     }
                 }

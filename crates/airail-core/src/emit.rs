@@ -330,14 +330,24 @@ fn emit_mount_json(m: &MountBlock) -> String {
             }
             MountItem::Signal { port, signal, call, always_enabled, .. } => {
                 let args: Vec<String> = call.args.iter().map(|a| escape_json(a)).collect();
-                signals.push(format!(
-                    "{{ \"port\": {}, \"signal\": {}, \"send\": {}, \"args\": [{}], \"auto_disable\": {} }}",
-                    escape_json(port),
-                    escape_json(signal),
-                    escape_json(&call.fact),
-                    args.join(", "),
-                    if *always_enabled { "false" } else { "true" }
-                ));
+                if port.is_empty() {
+                    signals.push(format!(
+                        "{{ \"port\": null, \"signal\": {}, \"encapsulated\": true, \"send\": {}, \"args\": [{}], \"auto_disable\": {} }}",
+                        escape_json(signal),
+                        escape_json(&call.fact),
+                        args.join(", "),
+                        if *always_enabled { "false" } else { "true" }
+                    ));
+                } else {
+                    signals.push(format!(
+                        "{{ \"port\": {}, \"signal\": {}, \"send\": {}, \"args\": [{}], \"auto_disable\": {} }}",
+                        escape_json(port),
+                        escape_json(signal),
+                        escape_json(&call.fact),
+                        args.join(", "),
+                        if *always_enabled { "false" } else { "true" }
+                    ));
+                }
             }
             MountItem::Each { port, from, key, match_field, arms, .. } => {
                 let arms_json: Vec<String> = arms
@@ -362,14 +372,24 @@ fn emit_mount_json(m: &MountBlock) -> String {
                             .map(|s| {
                                 let args: Vec<String> =
                                     s.call.args.iter().map(|a| escape_json(a)).collect();
-                                format!(
-                                    "{{ \"port\": {}, \"signal\": {}, \"send\": {}, \"args\": [{}], \"auto_disable\": {} }}",
-                                    escape_json(&s.port),
-                                    escape_json(&s.signal),
-                                    escape_json(&s.call.fact),
-                                    args.join(", "),
-                                    if s.always_enabled { "false" } else { "true" }
-                                )
+                                if s.port.is_empty() {
+                                    format!(
+                                        "{{ \"port\": null, \"signal\": {}, \"encapsulated\": true, \"send\": {}, \"args\": [{}], \"auto_disable\": {} }}",
+                                        escape_json(&s.signal),
+                                        escape_json(&s.call.fact),
+                                        args.join(", "),
+                                        if s.always_enabled { "false" } else { "true" }
+                                    )
+                                } else {
+                                    format!(
+                                        "{{ \"port\": {}, \"signal\": {}, \"send\": {}, \"args\": [{}], \"auto_disable\": {} }}",
+                                        escape_json(&s.port),
+                                        escape_json(&s.signal),
+                                        escape_json(&s.call.fact),
+                                        args.join(", "),
+                                        if s.always_enabled { "false" } else { "true" }
+                                    )
+                                }
                             })
                             .collect();
                         format!(
