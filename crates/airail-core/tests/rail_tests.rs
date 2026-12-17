@@ -134,8 +134,8 @@ rail bad_app (version: v1, host: "mothership/v1", mode: closed) {
   organ b (layer: service, allow: [a])
   dev organ tool_dev (allow: [])
   mount App to ctx.flow {
-    variant phase <- ui.phase
-    slot leak <- ui.token
+    phase <- ui.phase
+    leak  <- ui.token
     on saveBtn.click -> saveClicked
   }
   routes (mode: durable) {
@@ -150,10 +150,12 @@ rail bad_app (version: v1, host: "mothership/v1", mode: closed) {
       "schema": "ui.manifest.v1",
       "components": {
         "App": {
-          "variants": { "phase": ["idle"] },
-          "slots": ["leak"],
-          "inputs": [],
-          "nodes": { "saveBtn": "button", "unusedDeleteBtn": "button" }
+          "ports": {
+            "phase": { "kind": "variant", "states": ["idle"] },
+            "leak": { "kind": "slot" },
+            "saveBtn": { "kind": "control", "signals": ["press", "click"], "required": true },
+            "unusedDeleteBtn": { "kind": "control", "signals": ["press", "click"], "required": true }
+          }
         }
       }
     }"#).unwrap();
@@ -417,4 +419,169 @@ rail v (version: v1, host: "mothership/v1", mode: advisory) {
     let undecidable_cnt = report.diagnostics.iter().filter(|d| d.code == "RAIL-LAW-UNDECIDABLE").count();
     assert_eq!(violated_cnt, 2, "diags: {:?}", report.diagnostics);
     assert_eq!(undecidable_cnt, 1, "diags: {:?}", report.diagnostics);
+}
+
+#[test]
+fn platform_agnostic_mount_grammar_validates_when_match_each_cycles_and_taints() {
+    let src = r#"
+rail studio_mini (version: v1, host: "mothership/v1", mode: closed) {
+  cap {
+    store sqlite (table: docs, scope: owner(user_id))
+    taint untrusted: [external.linkUrl]
+    classify pii: [users.email]
+  }
+
+  mount Workspace to editor.flow {
+    phase <- ui.phase
+    title <- ui.title
+    nameIn <- ui.draftName
+    on nameIn.input -> draftChanged
+    on nameIn.commit -> draftCommitted
+    on nameIn.cancel -> draftCancelled
+
+    when ui.confirmOpen mount ConfirmDialog at modalSlot {
+      on confirmBtn.press -> confirmAccepted
+    }
+
+    match ui.activeTab at bodySlot {
+      inspector => mount InspectorPanel {
+        summary <- inspector.summary
+      }
+      timeline => mount TimelinePanel {
+        each trackList <- timeline.rows (key: id) match kind {
+          text => TextRow {
+            label <- row.label
+            on removeBtn.press -> removeRow(row.id)
+          }
+          code => CodeRow {
+            snippet <- row.label
+            on copyBtn.press -> copyRow(row.id)
+          }
+        }
+      }
+    }
+  }
+}
+"#;
+    let rail = parser::parse_rail(src).expect("studio_mini should parse");
+    let ui = json::parse_json(r#"{
+      "schema": "ui.manifest.v1",
+      "components": {
+        "Workspace": {
+          "ports": {
+            "phase": { "kind": "variant", "states": ["idle", "editing"] },
+            "title": { "kind": "prop" },
+            "nameIn": { "kind": "input", "signals": ["input", "change", "commit", "cancel"], "required": true },
+            "modalSlot": { "kind": "slot" },
+            "bodySlot": { "kind": "slot" }
+          }
+        },
+        "ConfirmDialog": {
+          "ports": {
+            "confirmBtn": { "kind": "control", "signals": ["press", "click"], "required": true }
+          }
+        },
+        "InspectorPanel": {
+          "ports": { "summary": { "kind": "prop" } }
+        },
+        "TimelinePanel": {
+          "ports": { "trackList": { "kind": "slot" } }
+        },
+        "TextRow": {
+          "ports": {
+            "label": { "kind": "prop" },
+            "removeBtn": { "kind": "control", "signals": ["press", "click"], "required": true }
+          }
+        },
+        "CodeRow": {
+          "ports": {
+            "snippet": { "kind": "prop" },
+            "copyBtn": { "kind": "control", "signals": ["press", "click"], "required": true }
+          }
+        }
+      }
+    }"#).unwrap();
+    let mach = json::parse_json(r#"{
+      "schema": "machine.manifest.v1",
+      "context": "editor",
+      "types": {
+        "Tab": { "kind": "enum", "variants": ["inspector", "timeline"] },
+        "RowKind": { "kind": "enum", "variants": ["text", "code"] },
+        "TrackRow": { "kind": "struct", "fields": { "id": "string", "kind": "RowKind", "label": "string" } }
+      },
+      "in_facts": [
+        { "name": "draftChanged", "fields": {} },
+        { "name": "draftCommitted", "fields": {} },
+        { "name": "draftCancelled", "fields": {} },
+        { "name": "confirmAccepted", "fields": {} },
+        { "name": "removeRow", "fields": {} },
+        { "name": "copyRow", "fields": {} }
+      ],
+      "machines": { "flow": { "states": ["idle", "editing"], "legal_inputs_by_state": {} } },
+      "views": {
+        "ui": { "pub": true, "type": "UiView", "fields": { "phase": "string", "title": "string", "draftName": "string", "confirmOpen": "bool", "activeTab": "Tab" } },
+        "inspector": { "pub": true, "type": "InspectorView", "fields": { "summary": "string" } },
+        "timeline": { "pub": true, "type": "TimelineView", "fields": { "rows": "TrackRow[]" } }
+      }
+    }"#).unwrap();
+    let host = json::parse_json(include_str!("../../../examples/hosts/mothership.schema.json")).unwrap();
+    let ctx = checker::CheckContext {
+        ui_manifests: vec![ui.clone()],
+        machine_manifests: vec![mach.clone()],
+        host_schema: Some(host.clone()),
+        workspace_evidence: None,
+    };
+    let report = checker::check_rail(&rail, &ctx);
+    assert_eq!(report.outcome, checker::CheckOutcome::Pass, "{:?}", report.diagnostics);
+
+    // Check canonical topology.v1.json includes taints, classifications, bindings, signals, each, submounts
+    let topo_str = emit::emit_topology_json(&rail, src);
+    let topo = json::parse_json(&topo_str).expect("valid topology.v1.json");
+    assert_eq!(topo.get("taints").and_then(json::Json::as_arr).unwrap().len(), 1);
+    assert_eq!(topo.get("classifications").and_then(json::Json::as_arr).unwrap().len(), 1);
+    let root_mount = &topo.get("mounts").and_then(json::Json::as_arr).unwrap()[0];
+    assert_eq!(root_mount.get("submounts").and_then(json::Json::as_arr).unwrap().len(), 2);
+
+    // View renders nested tree cleanly
+    let ascii = view::render_view(&rail);
+    assert!(ascii.contains("when ui.confirmOpen ConfirmDialog @modalSlot"));
+    assert!(ascii.contains("match ui.activeTab @bodySlot"));
+    assert!(ascii.contains("each trackList <- timeline.rows (key: id) match kind"));
+
+    // Negative 1: Non-exhaustive match fails with RAIL-MATCH-EXHAUSTIVE
+    let missing_arm = src.replace("code => CodeRow {\n            snippet <- row.label\n            on copyBtn.press -> copyRow(row.id)\n          }", "");
+    let r_miss = parser::parse_rail(&missing_arm).unwrap();
+    let rep_miss = checker::check_rail(&r_miss, &ctx);
+    assert!(rep_miss.diagnostics.iter().any(|d| d.code == "RAIL-MATCH-EXHAUSTIVE"), "{:?}", rep_miss.diagnostics);
+
+    // Negative 2: Invalid signal on port fails with RAIL-MOUNT-SIGNAL
+    let bad_sig = src.replace("on confirmBtn.press -> confirmAccepted", "on confirmBtn.keydown -> confirmAccepted");
+    let r_sig = parser::parse_rail(&bad_sig).unwrap();
+    let rep_sig = checker::check_rail(&r_sig, &ctx);
+    assert!(rep_sig.diagnostics.iter().any(|d| d.code == "RAIL-MOUNT-SIGNAL"), "{:?}", rep_sig.diagnostics);
+
+    // Negative 3: Submount cycle fails with RAIL-MOUNT-CYCLE
+    let cyc_src = r#"
+rail cyc (version: v1, mode: advisory) {
+  mount A to m.flow {
+    mount B at slot1 {
+      mount A at slot2 {}
+    }
+  }
+}
+"#;
+    let r_cyc = parser::parse_rail(cyc_src).unwrap();
+    let rep_cyc = checker::check_rail(&r_cyc, &checker::CheckContext::default());
+    assert!(rep_cyc.diagnostics.iter().any(|d| d.code == "RAIL-MOUNT-CYCLE"), "{:?}", rep_cyc.diagnostics);
+
+    // Negative 4: Legacy UI keywords rejected at parse
+    for bad_kw in [
+        "rail x (version: v1) { mount A to m.f { variant p <- ui.p } }",
+        "rail x (version: v1) { mount A to m.f { slot s <- ui.s } }",
+        "rail x (version: v1) { mount A to m.f { list r <- ui.r (key: id) as Row } }",
+        "rail x (version: v1) { mount A to m.f { input n <- ui.n, on change -> go } }",
+        "rail x (version: v1) { mount A to m.f { each a <- ui.a (key: id) as R { each b <- row.b (key: id) as S } } }",
+    ] {
+        assert!(parser::parse_rail(bad_kw).is_err(), "expected parse rejection for: {bad_kw}");
+    }
 }

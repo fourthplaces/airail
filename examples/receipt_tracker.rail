@@ -8,13 +8,18 @@ rail receipt_tracker (version: v1, host: "mothership/v1", mode: closed) {
   }
 
   mount ReceiptApp to receipts.flow {
-    variant phase       <- ui.phase
-    variant overBudget  <- ui.overBudget
-    slot    budgetLabel <- ui.budgetLabel
-    list    receiptList <- ui.rows (key: id) as ReceiptRow
-    input   merchantIn  <- ui.draftMerchant, on change -> draftEdited
-    on      saveBtn.click   -> saveClicked
-    on      cancelBtn.click -> cancelClicked
+    phase       <- ui.phase
+    overBudget  <- ui.overBudget
+    budgetLabel <- ui.budgetLabel
+    each receiptList <- ui.rows (key: id) as ReceiptRow {
+      merchant <- row.merchant
+      amount   <- row.amount
+      on deleteBtn.click -> deleteClicked(row.id)
+    }
+    merchantIn  <- ui.draftMerchant
+    on merchantIn.change -> draftEdited
+    on saveBtn.click     -> saveClicked
+    on cancelBtn.click   -> cancelClicked
   }
 
   routes (mode: durable) {

@@ -417,98 +417,268 @@ impl Parser {
     }
 
     fn parse_mount_block(&mut self) -> Result<MountBlock, String> {
+        self.parse_mount_block_inner(true, None)
+    }
+
+    fn parse_mount_block_inner(
+        &mut self,
+        require_source: bool,
+        inherited_at: Option<String>,
+    ) -> Result<MountBlock, String> {
         let span = self.expect_kw("mount")?;
         let (component, _) = self.expect_ident()?;
-        self.expect_kw("to")?;
-        let machine_path = self.parse_path_string()?;
-        self.expect_tok(TokKind::LBrace)?;
+        let at = if self.is_ident("at") {
+            self.bump();
+            let (p, _) = self.expect_ident()?;
+            Some(p)
+        } else {
+            inherited_at
+        };
+        let machine_path = if self.is_ident("to") {
+            self.bump();
+            Some(self.parse_path_string()?)
+        } else if require_source {
+            return Err(format!(
+                "{}:{}: top-level `mount {component}` requires `to <source>`",
+                span.line, span.col
+            ));
+        } else {
+            None
+        };
+
         let mut items = Vec::new();
-        while !matches!(self.peek().kind, TokKind::RBrace | TokKind::Eof) {
-            let (kw, ispan) = self.expect_ident()?;
-            match kw.as_str() {
-                "variant" => {
-                    let (name, _) = self.expect_ident()?;
+        if matches!(self.peek().kind, TokKind::LBrace) {
+            self.bump();
+            while !matches!(self.peek().kind, TokKind::RBrace | TokKind::Eof) {
+                // Any `<port> <- <path>` binding comes first so port names never collide with keywords
+                if matches!(self.peek().kind, TokKind::Ident(_))
+                    && matches!(self.peek_at(1).kind, TokKind::BackArrow)
+                {
+                    let (port, ispan) = self.expect_ident()?;
                     self.expect_tok(TokKind::BackArrow)?;
                     let from = self.parse_path_string()?;
-                    let partial = if self.is_ident("partial") {
-                        self.bump();
-                        true
-                    } else {
-                        false
-                    };
-                    items.push(MountItem::Variant { name, from, partial, span: ispan });
+                    items.push(MountItem::Binding { port, from, span: ispan });
+                    self.eat_comma();
+                    continue;
                 }
-                "slot" => {
-                    let (name, _) = self.expect_ident()?;
-                    self.expect_tok(TokKind::BackArrow)?;
+
+                if self.is_ident("mount") {
+                    let sub = self.parse_mount_block_inner(false, None)?;
+                    items.push(MountItem::SubMount(sub));
+                } else if self.is_ident("when") {
+                    let ispan = self.bump().span;
                     let from = self.parse_path_string()?;
-                    items.push(MountItem::Slot { name, from, span: ispan });
-                }
-                "surface" => {
-                    let (name, _) = self.expect_ident()?;
-                    self.expect_tok(TokKind::BackArrow)?;
+                    let sub = self.parse_mount_block_inner(false, None)?;
+                    if sub.at.is_none() {
+                        return Err(format!(
+                            "{}:{}: `when {from} mount {}` requires `at <port>`",
+                            ispan.line, ispan.col, sub.component
+                        ));
+                    }
+                    items.push(MountItem::WhenMount { from, mount: sub, span: ispan });
+                } else if self.is_ident("match") {
+                    let ispan = self.bump().span;
                     let from = self.parse_path_string()?;
-                    items.push(MountItem::Surface { name, from, span: ispan });
-                }
-                "list" => {
-                    let (slot, _) = self.expect_ident()?;
+                    self.expect_kw("at")?;
+                    let (at_port, _) = self.expect_ident()?;
+                    self.expect_tok(TokKind::LBrace)?;
+                    let mut cases = Vec::new();
+                    while !matches!(self.peek().kind, TokKind::RBrace | TokKind::Eof) {
+                        let (tag, tspan) = self.expect_ident()?;
+                        self.expect_tok(TokKind::FatArrow)?;
+                        let sub = self.parse_mount_block_inner(false, Some(at_port.clone()))?;
+                        cases.push(MatchCase { tag, mount: sub, span: tspan });
+                        self.eat_comma();
+                    }
+                    self.expect_tok(TokKind::RBrace)?;
+                    if cases.is_empty() {
+                        return Err(format!(
+                            "{}:{}: `match {from} at {at_port}` must declare at least one arm",
+                            ispan.line, ispan.col
+                        ));
+                    }
+                    items.push(MountItem::MatchMount { from, at: at_port, cases, span: ispan });
+                } else if self.is_ident("each") {
+                    let ispan = self.bump().span;
+                    let (port, _) = self.expect_ident()?;
                     self.expect_tok(TokKind::BackArrow)?;
                     let from = self.parse_path_string()?;
                     let attrs = self.parse_paren_attrs()?;
                     let key = attrs
                         .get("key")
                         .and_then(Value::as_ident_or_str)
-                        .ok_or_else(|| format!("{}:{}: list mount requires (key: <field>)", ispan.line, ispan.col))?
+                        .ok_or_else(|| {
+                            format!("{}:{}: `each {port}` requires `(key: <field>)`", ispan.line, ispan.col)
+                        })?
                         .to_string();
-                    self.expect_kw("as")?;
-                    let (comp, _) = self.expect_ident()?;
-                    items.push(MountItem::List {
-                        slot,
+
+                    let (match_field, arms) = if self.is_ident("as") {
+                        self.bump();
+                        let (target, tspan) = self.expect_ident()?;
+                        let body = if matches!(self.peek().kind, TokKind::LBrace) {
+                            self.parse_item_block()?
+                        } else {
+                            ItemBlock::default()
+                        };
+                        (None, vec![EachArm { tag: None, target, body, span: tspan }])
+                    } else if self.is_ident("match") {
+                        self.bump();
+                        let (field, _) = self.expect_ident()?;
+                        self.expect_tok(TokKind::LBrace)?;
+                        let mut arms = Vec::new();
+                        while !matches!(self.peek().kind, TokKind::RBrace | TokKind::Eof) {
+                            let (tag, tspan) = self.expect_ident()?;
+                            self.expect_tok(TokKind::FatArrow)?;
+                            let (target, _) = self.expect_ident()?;
+                            let body = if matches!(self.peek().kind, TokKind::LBrace) {
+                                self.parse_item_block()?
+                            } else {
+                                ItemBlock::default()
+                            };
+                            arms.push(EachArm { tag: Some(tag), target, body, span: tspan });
+                            self.eat_comma();
+                        }
+                        self.expect_tok(TokKind::RBrace)?;
+                        if arms.is_empty() {
+                            return Err(format!(
+                                "{}:{}: `each {port} ... match {field}` must declare at least one arm",
+                                ispan.line, ispan.col
+                            ));
+                        }
+                        (Some(field), arms)
+                    } else {
+                        let tok = self.peek();
+                        return Err(format!(
+                            "{}:{}: expected `as <Target>` or `match <field>` after `each {port} ... (key: {key})`, got {:?}",
+                            tok.span.line, tok.span.col, tok.kind
+                        ));
+                    };
+
+                    items.push(MountItem::Each {
+                        port,
                         from,
                         key,
-                        component: comp,
+                        match_field,
+                        arms,
                         span: ispan,
                     });
-                }
-                "input" => {
-                    let (node, _) = self.expect_ident()?;
-                    self.expect_tok(TokKind::BackArrow)?;
-                    let from = self.parse_path_string()?;
-                    self.expect_tok(TokKind::Comma)?;
-                    self.expect_kw("on")?;
-                    let (event, _) = self.expect_ident()?;
+                } else if self.is_ident("on") {
+                    let ispan = self.bump().span;
+                    let (port, signal) = self.parse_port_signal(ispan)?;
                     self.expect_tok(TokKind::Arrow)?;
-                    let (send, _) = self.expect_ident()?;
-                    items.push(MountItem::Input { node, from, event, send, span: ispan });
-                }
-                "on" => {
-                    let node_event = self.parse_path_string()?;
-                    self.expect_tok(TokKind::Arrow)?;
-                    let (send, _) = self.expect_ident()?;
+                    let call = self.parse_fact_call()?;
                     let always_enabled = if self.is_ident("always_enabled") {
                         self.bump();
                         true
                     } else {
                         false
                     };
-                    items.push(MountItem::Event {
-                        node_event,
-                        send,
+                    items.push(MountItem::Signal {
+                        port,
+                        signal,
+                        call,
                         always_enabled,
                         span: ispan,
                     });
-                }
-                other => {
+                } else {
+                    let (other, ospan) = self.expect_ident()?;
+                    if matches!(other.as_str(), "variant" | "slot" | "surface" | "list" | "input") {
+                        return Err(format!(
+                            "{}:{}: `{other}` is a UI-specific keyword removed from `.rail`; use platform-agnostic `port <- path`, `each port <- path (key: id) as Target`, or `on port.signal -> fact`",
+                            ospan.line, ospan.col
+                        ));
+                    }
                     return Err(format!(
                         "{}:{}: unexpected mount item '{other}'",
-                        ispan.line, ispan.col
+                        ospan.line, ospan.col
                     ));
                 }
+                self.eat_comma();
+            }
+            self.expect_tok(TokKind::RBrace)?;
+        }
+
+        Ok(MountBlock { component, at, machine_path, items, span })
+    }
+
+    fn parse_item_block(&mut self) -> Result<ItemBlock, String> {
+        self.expect_tok(TokKind::LBrace)?;
+        let mut block = ItemBlock::default();
+        while !matches!(self.peek().kind, TokKind::RBrace | TokKind::Eof) {
+            if matches!(self.peek().kind, TokKind::Ident(_))
+                && matches!(self.peek_at(1).kind, TokKind::BackArrow)
+            {
+                let (port, ispan) = self.expect_ident()?;
+                self.expect_tok(TokKind::BackArrow)?;
+                let from = self.parse_path_string()?;
+                block.bindings.push(ItemBinding { port, from, span: ispan });
+            } else if self.is_ident("on") {
+                let ispan = self.bump().span;
+                let (port, signal) = self.parse_port_signal(ispan)?;
+                self.expect_tok(TokKind::Arrow)?;
+                let call = self.parse_fact_call()?;
+                let always_enabled = if self.is_ident("always_enabled") {
+                    self.bump();
+                    true
+                } else {
+                    false
+                };
+                block.signals.push(ItemSignal {
+                    port,
+                    signal,
+                    call,
+                    always_enabled,
+                    span: ispan,
+                });
+            } else if self.is_ident("each") {
+                let tok = self.peek();
+                return Err(format!(
+                    "{}:{}: nested `each` inside `each` is forbidden (flatten trees/2D groups in your `.machine` view using a `depth` field + `each ... match`)",
+                    tok.span.line, tok.span.col
+                ));
+            } else {
+                let tok = self.peek();
+                return Err(format!(
+                    "{}:{}: only `port <- item.field` and `on port.signal -> fact(...)` are allowed inside an `each` item block, got {:?}",
+                    tok.span.line, tok.span.col, tok.kind
+                ));
             }
             self.eat_comma();
         }
         self.expect_tok(TokKind::RBrace)?;
-        Ok(MountBlock { component, machine_path, items, span })
+        Ok(block)
+    }
+
+    fn parse_port_signal(&mut self, span: Span) -> Result<(String, String), String> {
+        let full = self.parse_path_string()?;
+        let Some((port, signal)) = full.split_once('.') else {
+            return Err(format!(
+                "{}:{}: expected `<port>.<signal>` after `on`, got '{full}'",
+                span.line, span.col
+            ));
+        };
+        if signal.contains('.') {
+            return Err(format!(
+                "{}:{}: expected `<port>.<signal>` (single dot), got '{full}'",
+                span.line, span.col
+            ));
+        }
+        Ok((port.to_string(), signal.to_string()))
+    }
+
+    fn parse_fact_call(&mut self) -> Result<FactCall, String> {
+        let (fact, span) = self.expect_ident()?;
+        let mut args = Vec::new();
+        if matches!(self.peek().kind, TokKind::LParen) {
+            self.bump();
+            while !matches!(self.peek().kind, TokKind::RParen | TokKind::Eof) {
+                let arg = self.parse_path_string()?;
+                args.push(arg);
+                self.eat_comma();
+            }
+            self.expect_tok(TokKind::RParen)?;
+        }
+        Ok(FactCall { fact, args, span })
     }
 
     fn parse_always_block(&mut self) -> Result<AlwaysBlock, String> {

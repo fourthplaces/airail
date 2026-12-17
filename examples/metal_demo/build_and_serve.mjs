@@ -31,6 +31,7 @@ const BINS = {
   dotwork: path.join(FOURTHPLACES, 'dotwork/libs/rust/target/debug/dotwork'),
   airlock: path.join(FOURTHPLACES, 'airlock/target/debug/airlock'),
   tinkertankRuntime: path.join(FOURTHPLACES, 'tinkertank/libs/runtime'),
+  pcMetalSrc: path.join(FOURTHPLACES, 'dotwork/libs/pc-metal/src/index.ts'),
   hostSchema: path.join(AIRAIL_ROOT, 'examples/hosts/mothership.schema.json'),
 };
 
@@ -59,9 +60,13 @@ function buildCleanRoomMetal() {
   fs.copyFileSync(path.join(RUN4_DIR, 'ui/app.pc'), pcPath);
   fs.copyFileSync(path.join(RUN4_DIR, 'gen/invoice_desk.pure.ts'), pureSrcPath);
 
-  // Upgrade Run-4 invoice_desk.rail to v0.2 statically evaluated `always` laws
+  // Upgrade Run-4 invoice_desk.rail to v0.2 platform-agnostic mount syntax & statically evaluated `always` laws
   const railSrc = fs
     .readFileSync(path.join(RUN4_DIR, 'invoice_desk.rail'), 'utf8')
+    .replace(
+      /mount InvoiceDeskApp to invoice_desk\.flow \{[\s\S]*?\n  \}/,
+      `mount InvoiceDeskApp to invoice_desk.flow {\n    phase       <- ui.phase\n    overCap     <- ui.overCap\n    budgetLabel <- ui.budgetLabel\n    vendorLabel <- ui.vendorLabel\n    amountLabel <- ui.amountLabel\n    errorLabel  <- ui.error\n    each invoiceList <- ui.rows (key: id) as InvoiceRow {\n      label <- row.vendor\n      meta  <- row.invoiceNumber\n    }\n    searchInput <- ui.searchQuery\n    on searchInput.input  -> searchChanged\n    on searchInput.change -> searchChanged\n    on pasteBtn.click     -> pasteSubmitted\n    on editBtn.click      -> draftEdited\n    on requestBtn.click   -> requestPayoutClicked\n    on approveBtn.click   -> approvalSigned\n    on cancelBtn.click    -> cancelClicked\n  }`,
+    )
     .replace(
       /always "never submit payout without prior approval"[\s\S]*?\}/,
       `always "untrusted text never reaches irreversible sinks unapproved and zero lethal trifecta" {\n    (tainted_by(parseInvoice.rawText, untrusted) => require_approval) and no_lethal_trifecta and secret_never_mounted\n  }`,
@@ -96,11 +101,12 @@ function buildCleanRoomMetal() {
     '--out', path.join(DIST_DIR, 'policy'),
   ]);
 
-  // 4. External Dotwork Metal DOM adapter (ZERO React!)
+  // 4. External Dotwork Metal DOM adapter (compiled Layer 1 pc-dom + Layer 2 fused Metal — ZERO React!)
   run(BINS.dotwork, [
     'rail-mounts',
     path.join(DIST_DIR, 'policy/topology.v1.json'),
     '--pc', pcPath,
+    '--runtime', './pc-metal.mjs',
     '--out', DIST_DIR,
     '--target', 'metal',
   ]);
@@ -111,6 +117,7 @@ function buildCleanRoomMetal() {
 
   // 6. Strip TypeScript types with Node 22 built-in stripTypeScriptTypes (zero external bundler!)
   const rtTs = fs.readFileSync(path.join(BINS.tinkertankRuntime, 'index.ts'), 'utf8');
+  const pcMetalTs = fs.readFileSync(BINS.pcMetalSrc, 'utf8');
   const genTs = fs
     .readFileSync(path.join(DIST_DIR, 'gen/invoice_desk.gen.ts'), 'utf8')
     .replaceAll('@fourthplaces/machine-runtime', './machine-runtime.mjs');
@@ -118,6 +125,7 @@ function buildCleanRoomMetal() {
     .readFileSync(pureSrcPath, 'utf8')
     .replaceAll('./invoice_desk.gen.ts', './invoice_desk.gen.mjs');
 
+  fs.writeFileSync(path.join(DIST_DIR, 'pc-metal.mjs'), stripTypeScriptTypes(pcMetalTs));
   fs.writeFileSync(path.join(DIST_DIR, 'machine-runtime.mjs'), stripTypeScriptTypes(rtTs));
   fs.writeFileSync(path.join(DIST_DIR, 'invoice_desk.gen.mjs'), stripTypeScriptTypes(genTs));
   fs.writeFileSync(path.join(DIST_DIR, 'invoice_desk.pure.mjs'), stripTypeScriptTypes(pureTs));
@@ -146,7 +154,7 @@ function buildCleanRoomMetal() {
     import { createContextRuntime, realClock } from "./machine-runtime.mjs";
     import { InvoiceDeskSpec } from "./invoice_desk.gen.mjs";
     import { invoice_deskPure } from "./invoice_desk.pure.mjs";
-    import { mountMetalApp } from "./invoice_desk.metal.mjs";
+    import { mountApp } from "./invoice_desk.metal.mjs";
 
     const SAMPLES = [
       { vendor: "Acme Cloud Corp", amountCents: 65000, invoiceNumber: "INV-2026-001" },
@@ -187,7 +195,7 @@ function buildCleanRoomMetal() {
       for (const fn of listeners) fn();
     });
 
-    const mounted = mountMetalApp(document.getElementById("app-host"), {
+    const mounted = mountApp(document.getElementById("app-host"), {
       getView: (name) => rt.evalView(name),
       send: (event, payload) => {
         if (event === "pasteSubmitted") {
@@ -202,6 +210,8 @@ function buildCleanRoomMetal() {
         }
       },
       canAccept: (event, key) => rt.canAccept(event, key),
+      getStateEpoch: () => rt.getStateEpoch(),
+      subscribeView: (name, fn) => rt.subscribeView(name, fn),
       subscribe: (fn) => {
         listeners.add(fn);
         return () => listeners.delete(fn);

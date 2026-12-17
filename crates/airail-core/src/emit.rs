@@ -280,77 +280,160 @@ pub fn emit_topology_json(rail: &RailFile, source_text: &str) -> String {
         .collect();
     out.push_str(&format!("  \"organs\": [{}],\n", organs.join(", ")));
 
-    let mounts: Vec<String> = rail
-        .mounts
-        .iter()
-        .map(|m| {
-            let mut variants = Vec::new();
-            let mut slots = Vec::new();
-            let mut surfaces = Vec::new();
-            let mut lists = Vec::new();
-            let mut inputs = Vec::new();
-            let mut events = Vec::new();
-            for item in &m.items {
-                match item {
-                    MountItem::Variant { name, from, partial, .. } => variants.push(format!(
-                        "{{ \"name\": {}, \"from\": {}, \"exhaustive\": {} }}",
-                        escape_json(name),
-                        escape_json(from),
-                        if *partial { "false" } else { "true" }
-                    )),
-                    MountItem::Slot { name, from, .. } => slots.push(format!(
-                        "{{ \"name\": {}, \"from\": {} }}",
-                        escape_json(name),
-                        escape_json(from)
-                    )),
-                    MountItem::Surface { name, from, .. } => surfaces.push(format!(
-                        "{{ \"name\": {}, \"from\": {} }}",
-                        escape_json(name),
-                        escape_json(from)
-                    )),
-                    MountItem::List { slot, from, key, component, .. } => lists.push(format!(
-                        "{{ \"slot\": {}, \"from\": {}, \"key\": {}, \"component\": {} }}",
-                        escape_json(slot),
-                        escape_json(from),
-                        escape_json(key),
-                        escape_json(component)
-                    )),
-                    MountItem::Input { node, from, event, send, .. } => inputs.push(format!(
-                        "{{ \"node\": {}, \"from\": {}, \"event\": {}, \"send\": {} }}",
-                        escape_json(node),
-                        escape_json(from),
-                        escape_json(event),
-                        escape_json(send)
-                    )),
-                    MountItem::Event { node_event, send, always_enabled, .. } => {
-                        let mut parts = node_event.split('.');
-                        let node = parts.next().unwrap_or(node_event);
-                        let ev = parts.next().unwrap_or("click");
-                        events.push(format!(
-                            "{{ \"node\": {}, \"event\": {}, \"send\": {}, \"auto_disable\": {} }}",
-                            escape_json(node),
-                            escape_json(ev),
-                            escape_json(send),
-                            if *always_enabled { "false" } else { "true" }
-                        ));
-                    }
-                }
+    let mut taints = Vec::new();
+    let mut classifications = Vec::new();
+    for cap in &rail.caps {
+        match cap {
+            CapItem::Taint { label, paths, .. } => {
+                let ps: Vec<String> = paths.iter().map(|p| escape_json(p)).collect();
+                taints.push(format!(
+                    "{{ \"label\": {}, \"paths\": [{}] }}",
+                    escape_json(label),
+                    ps.join(", ")
+                ));
             }
-            format!(
-                "{{ \"component\": {}, \"machine\": {}, \"variants\": [{}], \"slots\": [{}], \"surfaces\": [{}], \"lists\": [{}], \"inputs\": [{}], \"events\": [{}] }}",
-                escape_json(&m.component),
-                escape_json(&m.machine_path),
-                variants.join(", "),
-                slots.join(", "),
-                surfaces.join(", "),
-                lists.join(", "),
-                inputs.join(", "),
-                events.join(", ")
-            )
-        })
-        .collect();
+            CapItem::Classify { level, paths, .. } => {
+                let ps: Vec<String> = paths.iter().map(|p| escape_json(p)).collect();
+                classifications.push(format!(
+                    "{{ \"level\": {}, \"paths\": [{}] }}",
+                    escape_json(level.as_str()),
+                    ps.join(", ")
+                ));
+            }
+            _ => {}
+        }
+    }
+    out.push_str(&format!("  \"taints\": [{}],\n", taints.join(", ")));
+    out.push_str(&format!("  \"classifications\": [{}],\n", classifications.join(", ")));
+
+    let mounts: Vec<String> = rail.mounts.iter().map(emit_mount_json).collect();
     out.push_str(&format!("  \"mounts\": [{}],\n", mounts.join(", ")));
     out.push_str(&format!("  \"always\": {}\n", rail.always.len()));
     out.push_str("}\n");
     out
+}
+
+fn emit_mount_json(m: &MountBlock) -> String {
+    let mut bindings = Vec::new();
+    let mut signals = Vec::new();
+    let mut eaches = Vec::new();
+    let mut submounts = Vec::new();
+
+    for item in &m.items {
+        match item {
+            MountItem::Binding { port, from, .. } => {
+                bindings.push(format!(
+                    "{{ \"port\": {}, \"from\": {} }}",
+                    escape_json(port),
+                    escape_json(from)
+                ));
+            }
+            MountItem::Signal { port, signal, call, always_enabled, .. } => {
+                let args: Vec<String> = call.args.iter().map(|a| escape_json(a)).collect();
+                signals.push(format!(
+                    "{{ \"port\": {}, \"signal\": {}, \"send\": {}, \"args\": [{}], \"auto_disable\": {} }}",
+                    escape_json(port),
+                    escape_json(signal),
+                    escape_json(&call.fact),
+                    args.join(", "),
+                    if *always_enabled { "false" } else { "true" }
+                ));
+            }
+            MountItem::Each { port, from, key, match_field, arms, .. } => {
+                let arms_json: Vec<String> = arms
+                    .iter()
+                    .map(|arm| {
+                        let ab: Vec<String> = arm
+                            .body
+                            .bindings
+                            .iter()
+                            .map(|b| {
+                                format!(
+                                    "{{ \"port\": {}, \"from\": {} }}",
+                                    escape_json(&b.port),
+                                    escape_json(&b.from)
+                                )
+                            })
+                            .collect();
+                        let asig: Vec<String> = arm
+                            .body
+                            .signals
+                            .iter()
+                            .map(|s| {
+                                let args: Vec<String> =
+                                    s.call.args.iter().map(|a| escape_json(a)).collect();
+                                format!(
+                                    "{{ \"port\": {}, \"signal\": {}, \"send\": {}, \"args\": [{}], \"auto_disable\": {} }}",
+                                    escape_json(&s.port),
+                                    escape_json(&s.signal),
+                                    escape_json(&s.call.fact),
+                                    args.join(", "),
+                                    if s.always_enabled { "false" } else { "true" }
+                                )
+                            })
+                            .collect();
+                        format!(
+                            "{{ \"tag\": {}, \"target\": {}, \"bindings\": [{}], \"signals\": [{}] }}",
+                            arm.tag.as_deref().map(escape_json).unwrap_or_else(|| "null".into()),
+                            escape_json(&arm.target),
+                            ab.join(", "),
+                            asig.join(", ")
+                        )
+                    })
+                    .collect();
+                eaches.push(format!(
+                    "{{ \"port\": {}, \"from\": {}, \"key\": {}, \"match_field\": {}, \"arms\": [{}] }}",
+                    escape_json(port),
+                    escape_json(from),
+                    escape_json(key),
+                    match_field.as_deref().map(escape_json).unwrap_or_else(|| "null".into()),
+                    arms_json.join(", ")
+                ));
+            }
+            MountItem::SubMount(sub) => {
+                submounts.push(format!(
+                    "{{ \"port\": {}, \"kind\": \"always\", \"from\": null, \"cases\": [{{ \"tag\": null, \"mount\": {} }}] }}",
+                    sub.at.as_deref().map(escape_json).unwrap_or_else(|| "null".into()),
+                    emit_mount_json(sub)
+                ));
+            }
+            MountItem::WhenMount { from, mount, .. } => {
+                submounts.push(format!(
+                    "{{ \"port\": {}, \"kind\": \"when\", \"from\": {}, \"cases\": [{{ \"tag\": null, \"mount\": {} }}] }}",
+                    mount.at.as_deref().map(escape_json).unwrap_or_else(|| "null".into()),
+                    escape_json(from),
+                    emit_mount_json(mount)
+                ));
+            }
+            MountItem::MatchMount { from, at, cases, .. } => {
+                let cases_json: Vec<String> = cases
+                    .iter()
+                    .map(|c| {
+                        format!(
+                            "{{ \"tag\": {}, \"mount\": {} }}",
+                            escape_json(&c.tag),
+                            emit_mount_json(&c.mount)
+                        )
+                    })
+                    .collect();
+                submounts.push(format!(
+                    "{{ \"port\": {}, \"kind\": \"match\", \"from\": {}, \"cases\": [{}] }}",
+                    escape_json(at),
+                    escape_json(from),
+                    cases_json.join(", ")
+                ));
+            }
+        }
+    }
+
+    format!(
+        "{{ \"component\": {}, \"machine\": {}, \"at\": {}, \"bindings\": [{}], \"signals\": [{}], \"each\": [{}], \"submounts\": [{}] }}",
+        escape_json(&m.component),
+        m.machine_path.as_deref().map(escape_json).unwrap_or_else(|| "null".into()),
+        m.at.as_deref().map(escape_json).unwrap_or_else(|| "null".into()),
+        bindings.join(", "),
+        signals.join(", "),
+        eaches.join(", "),
+        submounts.join(", ")
+    )
 }

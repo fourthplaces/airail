@@ -115,13 +115,17 @@ await test('E2E Positive: .machine + .rail -> dotwork scaffold -> rail build -> 
   }
 
   mount LedgerApp to ledger.flow {
-    variant phase      <- ui.phase
-    variant overCap    <- ui.overCap
-    slot    totalLabel <- ui.totalLabel
-    list    entryList  <- ui.rows (key: id) as EntryRow
-    input   queryIn    <- ui.query, on change -> queryChanged
-    on      submitBtn.click -> submitClicked
-    on      resetBtn.click  -> resetClicked
+    phase      <- ui.phase
+    overCap    <- ui.overCap
+    totalLabel <- ui.totalLabel
+    each entryList <- ui.rows (key: id) as EntryRow {
+      label <- row.id
+      meta  <- row.amount
+    }
+    queryIn <- ui.query
+    on queryIn.change -> queryChanged
+    on submitBtn.click -> submitClicked
+    on resetBtn.click  -> resetClicked
   }
 
   routes (mode: durable) {
@@ -206,8 +210,13 @@ await test('E2E Positive: .machine + .rail -> dotwork scaffold -> rail build -> 
   const metal = fs.readFileSync(path.join(appDir, 'mounts/ledger.metal.mjs'), 'utf8');
   assert.ok(tsx.includes('submitBtnDisabled: !canAccept("submitClicked")'));
   assert.ok(swift.includes('ForEach(store.ui.rows, id: \\.id)'));
-  assert.ok(metal.includes('export function mountMetalApp'));
+  assert.ok(metal.includes('export function mountApp'));
   assert.ok(!metal.includes('from "react"'), 'metal emitter must NEVER import React');
+  assert.ok(!metal.includes('querySelector'), 'compiled metal must NEVER use querySelector');
+  assert.ok(!metal.includes('MOUNTS'), 'compiled metal must NEVER interpret MOUNTS JSON');
+  const domMjs = fs.readFileSync(path.join(appDir, 'mounts/app.pc.dom.mjs'), 'utf8');
+  assert.ok(!domMjs.includes('querySelector'), 'compiled pc-dom must NEVER use querySelector');
+  assert.ok(!domMjs.includes('data-pc-slot'), 'compiled pc-dom must NEVER wrap slots in span');
 
   // 5. Execute the real compiled Tinkertank machine + pure handler + autoVerifyContext!
   const pureTs = `import { defineLedgerPure } from "./ledger.gen.ts";

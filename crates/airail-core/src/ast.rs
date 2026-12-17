@@ -324,47 +324,96 @@ pub struct RouteRule {
 #[derive(Debug, Clone, PartialEq)]
 pub struct MountBlock {
     pub component: String,
-    pub machine_path: String,
+    pub at: Option<String>,
+    pub machine_path: Option<String>,
     pub items: Vec<MountItem>,
     pub span: Span,
 }
 
 #[derive(Debug, Clone, PartialEq)]
+pub struct FactCall {
+    pub fact: String,
+    pub args: Vec<String>,
+    pub span: Span,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct ItemBinding {
+    pub port: String,
+    pub from: String,
+    pub span: Span,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct ItemSignal {
+    pub port: String,
+    pub signal: String,
+    pub call: FactCall,
+    pub always_enabled: bool,
+    pub span: Span,
+}
+
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct ItemBlock {
+    pub bindings: Vec<ItemBinding>,
+    pub signals: Vec<ItemSignal>,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct EachArm {
+    pub tag: Option<String>,
+    pub target: String,
+    pub body: ItemBlock,
+    pub span: Span,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct MatchCase {
+    pub tag: String,
+    pub mount: MountBlock,
+    pub span: Span,
+}
+
+#[derive(Debug, Clone, PartialEq)]
 pub enum MountItem {
-    Variant {
-        name: String,
-        from: String,
-        partial: bool,
-        span: Span,
-    },
-    Slot {
-        name: String,
+    /// `port <- view.field`
+    Binding {
+        port: String,
         from: String,
         span: Span,
     },
-    Surface {
-        name: String,
-        from: String,
+    /// `on port.signal -> fact(item.field)?`
+    Signal {
+        port: String,
+        signal: String,
+        call: FactCall,
+        always_enabled: bool,
         span: Span,
     },
-    List {
-        slot: String,
+    /// Flat collection mount:
+    /// `each port <- view.rows (key: id) as Target { ... }`
+    /// or `each port <- view.rows (key: id) match kind { tag => Target { ... } }`
+    Each {
+        port: String,
         from: String,
         key: String,
-        component: String,
+        match_field: Option<String>,
+        arms: Vec<EachArm>,
         span: Span,
     },
-    Input {
-        node: String,
+    /// Unconditional nested `mount Target (at port)? (to Source)? { ... }`
+    SubMount(MountBlock),
+    /// Conditional `when view.flag mount Target at port (to Source)? { ... }`
+    WhenMount {
         from: String,
-        event: String,
-        send: String,
+        mount: MountBlock,
         span: Span,
     },
-    Event {
-        node_event: String,
-        send: String,
-        always_enabled: bool,
+    /// Switched `match view.tag at port { tag => mount Target (to Source)? { ... } }`
+    MatchMount {
+        from: String,
+        at: String,
+        cases: Vec<MatchCase>,
         span: Span,
     },
 }

@@ -51,6 +51,9 @@ pub fn semantic_diff(base: &RailFile, head: &RailFile) -> Vec<DiffFinding> {
     // 4. Route security widening (weakened taint, dropped dedupe/idempotent_by, dropped auth)
     check_route_diff(&base.routes, &head.routes, &mut findings);
 
+    // 4b. Mount wiring guardrails (dropped auto_disable, dropped conditional `when` guards)
+    check_mount_diff(&base.mounts, &head.mounts, &mut findings);
+
     // 5. Dropped or modified `always` laws
     let head_always: BTreeMap<&str, String> = head
         .always
@@ -501,6 +504,133 @@ fn check_cap_diff(base: &[CapItem], head: &[CapItem], findings: &mut Vec<DiffFin
                 severity: "WIDENING",
                 category: "forbid",
                 message: format!("removed forbid rule `forbid {s} inside {i}`"),
+            });
+        }
+    }
+}
+
+fn check_mount_diff(base: &[MountBlock], head: &[MountBlock], findings: &mut Vec<DiffFinding>) {
+    fn collect_mount_facts(
+        m: &MountBlock,
+        prefix: &str,
+        auto_disabled: &mut BTreeSet<String>,
+        when_guards: &mut BTreeMap<String, String>,
+    ) {
+        let scope = if prefix.is_empty() {
+            m.component.clone()
+        } else {
+            format!("{prefix}/{}", m.component)
+        };
+        for item in &m.items {
+            match item {
+                MountItem::Signal { port, signal, call, always_enabled, .. } => {
+                    if !always_enabled {
+                        auto_disabled.insert(format!("{scope}:{port}.{signal}->{}", call.fact));
+                    }
+                }
+                MountItem::Each { port, arms, .. } => {
+                    for arm in arms {
+                        let arm_scope = format!("{scope}#{port}/{}", arm.target);
+                        for s in &arm.body.signals {
+                            if !s.always_enabled {
+                                auto_disabled.insert(format!(
+                                    "{arm_scope}:{}.{}->{}",
+                                    s.port, s.signal, s.call.fact
+                                ));
+                            }
+                        }
+                    }
+                }
+                MountItem::SubMount(sub) => {
+                    collect_mount_facts(sub, &scope, auto_disabled, when_guards);
+                }
+                MountItem::WhenMount { from, mount, .. } => {
+                    let key = format!(
+                        "{scope}@{}->{}",
+                        mount.at.as_deref().unwrap_or("*"),
+                        mount.component
+                    );
+                    when_guards.insert(key, from.clone());
+                    collect_mount_facts(mount, &scope, auto_disabled, when_guards);
+                }
+                MountItem::MatchMount { cases, .. } => {
+                    for c in cases {
+                        collect_mount_facts(&c.mount, &scope, auto_disabled, when_guards);
+                    }
+                }
+                MountItem::Binding { .. } => {}
+            }
+        }
+    }
+
+    fn collect_all_signals(m: &MountBlock, prefix: &str, out: &mut BTreeMap<String, bool>) {
+        let scope = if prefix.is_empty() {
+            m.component.clone()
+        } else {
+            format!("{prefix}/{}", m.component)
+        };
+        for item in &m.items {
+            match item {
+                MountItem::Signal { port, signal, call, always_enabled, .. } => {
+                    out.insert(format!("{scope}:{port}.{signal}->{}", call.fact), !*always_enabled);
+                }
+                MountItem::Each { port, arms, .. } => {
+                    for arm in arms {
+                        let arm_scope = format!("{scope}#{port}/{}", arm.target);
+                        for s in &arm.body.signals {
+                            out.insert(
+                                format!("{arm_scope}:{}.{}->{}", s.port, s.signal, s.call.fact),
+                                !s.always_enabled,
+                            );
+                        }
+                    }
+                }
+                MountItem::SubMount(sub) | MountItem::WhenMount { mount: sub, .. } => {
+                    collect_all_signals(sub, &scope, out);
+                }
+                MountItem::MatchMount { cases, .. } => {
+                    for c in cases {
+                        collect_all_signals(&c.mount, &scope, out);
+                    }
+                }
+                MountItem::Binding { .. } => {}
+            }
+        }
+    }
+
+    let mut base_auto = BTreeSet::new();
+    let mut base_when = BTreeMap::new();
+    for m in base {
+        collect_mount_facts(m, "", &mut base_auto, &mut base_when);
+    }
+
+    let mut head_signals = BTreeMap::new();
+    let mut head_auto = BTreeSet::new();
+    let mut head_when = BTreeMap::new();
+    for m in head {
+        collect_all_signals(m, "", &mut head_signals);
+        collect_mount_facts(m, "", &mut head_auto, &mut head_when);
+    }
+
+    for sig in base_auto {
+        if let Some(&still_auto) = head_signals.get(&sig)
+            && !still_auto
+        {
+            findings.push(DiffFinding {
+                severity: "WIDENING",
+                category: "mount_auto_disable",
+                message: format!("signal `{sig}` disabled `auto_disable` guard (`always_enabled`)"),
+            });
+        }
+    }
+
+    for (key, cond) in base_when {
+        if !head_when.contains_key(&key) {
+            // Check if it was promoted to an unconditional mount
+            findings.push(DiffFinding {
+                severity: "WIDENING",
+                category: "mount_guard",
+                message: format!("conditional `when {cond}` mount `{key}` was removed or unguarded"),
             });
         }
     }

@@ -37,15 +37,7 @@ pub fn check_always_and_forbid_laws(rail: &RailFile, diags: &mut Vec<Diagnostic>
                 _ => continue,
             };
             for m in &rail.mounts {
-                for item in &m.items {
-                    let from = match item {
-                        MountItem::Variant { from, .. }
-                        | MountItem::Slot { from, .. }
-                        | MountItem::Surface { from, .. }
-                        | MountItem::List { from, .. }
-                        | MountItem::Input { from, .. } => from.as_str(),
-                        MountItem::Event { .. } => continue,
-                    };
+                for from in collect_mount_binding_paths(m) {
                     for p in paths {
                         let p_leaf = p.rsplit('.').next().unwrap_or(p);
                         let f_leaf = from.rsplit('.').next().unwrap_or(from);
@@ -57,7 +49,7 @@ pub fn check_always_and_forbid_laws(rail: &RailFile, diags: &mut Vec<Diagnostic>
                                 Some(inside.clone()),
                                 format!("forbid:{subject}:inside:{inside}:{from}"),
                                 format!(
-                                    "`forbid {subject} inside {inside}` violated: classified path '{p}' is mounted to UI binding '{from}'"
+                                    "`forbid {subject} inside {inside}` violated: classified path '{p}' is mounted to binding '{from}'"
                                 ),
                             ));
                         }
@@ -186,15 +178,7 @@ fn eval_static_flag(name: &str, rail: &RailFile) -> Result<bool, String> {
                 }
             }
             for m in &rail.mounts {
-                for item in &m.items {
-                    let from = match item {
-                        MountItem::Variant { from, .. }
-                        | MountItem::Slot { from, .. }
-                        | MountItem::Surface { from, .. }
-                        | MountItem::List { from, .. }
-                        | MountItem::Input { from, .. } => from.as_str(),
-                        MountItem::Event { .. } => continue,
-                    };
+                for from in collect_mount_binding_paths(m) {
                     let f_leaf = from.rsplit('.').next().unwrap_or(from);
                     for s in &secrets {
                         let s_leaf = s.rsplit('.').next().unwrap_or(s);
@@ -356,4 +340,34 @@ fn total_daily_spend_micro_usd(rail: &RailFile) -> Result<u64, String> {
         }
     }
     Ok(total)
+}
+
+pub(crate) fn collect_mount_binding_paths(m: &MountBlock) -> Vec<&str> {
+    let mut out = Vec::new();
+    for item in &m.items {
+        match item {
+            MountItem::Binding { from, .. } => out.push(from.as_str()),
+            MountItem::Each { from, arms, .. } => {
+                out.push(from.as_str());
+                for arm in arms {
+                    for b in &arm.body.bindings {
+                        out.push(b.from.as_str());
+                    }
+                }
+            }
+            MountItem::SubMount(sub) => out.extend(collect_mount_binding_paths(sub)),
+            MountItem::WhenMount { from, mount, .. } => {
+                out.push(from.as_str());
+                out.extend(collect_mount_binding_paths(mount));
+            }
+            MountItem::MatchMount { from, cases, .. } => {
+                out.push(from.as_str());
+                for c in cases {
+                    out.extend(collect_mount_binding_paths(&c.mount));
+                }
+            }
+            MountItem::Signal { .. } => {}
+        }
+    }
+    out
 }

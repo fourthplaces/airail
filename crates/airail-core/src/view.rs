@@ -76,17 +76,8 @@ pub fn render_view(rail: &RailFile) -> String {
     if !rail.mounts.is_empty() {
         out.push_str("  mount\n");
         for (idx, m) in rail.mounts.iter().enumerate() {
-            let branch = if idx + 1 == rail.mounts.len() { "└─" } else { "├─" };
-            let v_cnt = m.items.iter().filter(|i| matches!(i, MountItem::Variant { .. })).count();
-            let ev_cnt = m
-                .items
-                .iter()
-                .filter(|i| matches!(i, MountItem::Event { .. } | MountItem::Input { .. }))
-                .count();
-            out.push_str(&format!(
-                "    {branch} {} ◄──► {}  [{v_cnt} variant(s) · {ev_cnt} control(s)]\n",
-                m.component, m.machine_path
-            ));
+            let is_last = idx + 1 == rail.mounts.len();
+            render_mount_tree(m, "    ", is_last, None, &mut out);
         }
     }
 
@@ -130,4 +121,85 @@ pub fn render_view(rail: &RailFile) -> String {
     }
 
     out
+}
+
+fn render_mount_tree(
+    m: &MountBlock,
+    indent: &str,
+    is_last: bool,
+    prefix_label: Option<&str>,
+    out: &mut String,
+) {
+    let branch = if is_last { "└─" } else { "├─" };
+    let child_indent = format!("{indent}{}", if is_last { "   " } else { "│  " });
+
+    let b_cnt = m.items.iter().filter(|i| matches!(i, MountItem::Binding { .. })).count();
+    let s_cnt = m.items.iter().filter(|i| matches!(i, MountItem::Signal { .. })).count();
+    let target_str = m
+        .machine_path
+        .as_deref()
+        .map(|mp| format!(" ◄──► {mp}"))
+        .unwrap_or_else(|| " (inherited)".into());
+    let at_str = m.at.as_deref().map(|a| format!(" @{a}")).unwrap_or_default();
+    let lbl = prefix_label.map(|l| format!("{l} ")).unwrap_or_default();
+
+    out.push_str(&format!(
+        "{indent}{branch} {lbl}{}{at_str}{target_str}  [{b_cnt} binding(s) · {s_cnt} signal(s)]\n",
+        m.component
+    ));
+
+    let children: Vec<&MountItem> = m
+        .items
+        .iter()
+        .filter(|i| {
+            matches!(
+                i,
+                MountItem::Each { .. }
+                    | MountItem::SubMount(_)
+                    | MountItem::WhenMount { .. }
+                    | MountItem::MatchMount { .. }
+            )
+        })
+        .collect();
+
+    for (idx, item) in children.iter().enumerate() {
+        let last_child = idx + 1 == children.len();
+        match item {
+            MountItem::Each { port, from, key, match_field, arms, .. } => {
+                let c_branch = if last_child { "└─" } else { "├─" };
+                let targets: Vec<String> = arms
+                    .iter()
+                    .map(|a| match &a.tag {
+                        Some(t) => format!("{t}=>{}", a.target),
+                        None => a.target.clone(),
+                    })
+                    .collect();
+                let mf = match_field
+                    .as_deref()
+                    .map(|f| format!(" match {f}"))
+                    .unwrap_or_default();
+                out.push_str(&format!(
+                    "{child_indent}{c_branch} each {port} <- {from} (key: {key}){mf} [{}]\n",
+                    targets.join(", ")
+                ));
+            }
+            MountItem::SubMount(sub) => {
+                render_mount_tree(sub, &child_indent, last_child, None, out);
+            }
+            MountItem::WhenMount { from, mount, .. } => {
+                let lbl = format!("when {from}");
+                render_mount_tree(mount, &child_indent, last_child, Some(&lbl), out);
+            }
+            MountItem::MatchMount { from, at, cases, .. } => {
+                let c_branch = if last_child { "└─" } else { "├─" };
+                let case_indent = format!("{child_indent}{}", if last_child { "   " } else { "│  " });
+                out.push_str(&format!("{child_indent}{c_branch} match {from} @{at}\n"));
+                for (ci, c) in cases.iter().enumerate() {
+                    let lbl = format!("{} =>", c.tag);
+                    render_mount_tree(&c.mount, &case_indent, ci + 1 == cases.len(), Some(&lbl), out);
+                }
+            }
+            _ => {}
+        }
+    }
 }
