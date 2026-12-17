@@ -31,7 +31,7 @@ const BINS = {
   dotwork: path.join(FOURTHPLACES, 'dotwork/libs/rust/target/debug/dotwork'),
   airlock: path.join(FOURTHPLACES, 'airlock/target/debug/airlock'),
   tinkertankRuntime: path.join(FOURTHPLACES, 'tinkertank/libs/runtime'),
-  pcMetalSrc: path.join(FOURTHPLACES, 'dotwork/libs/pc-metal/src/index.ts'),
+  pcMetalSrc: path.join(FOURTHPLACES, 'dotwork/libs/pc-dom/src/index.ts'),
   hostSchema: path.join(AIRAIL_ROOT, 'examples/hosts/mothership.schema.json'),
 };
 
