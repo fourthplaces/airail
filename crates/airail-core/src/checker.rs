@@ -910,7 +910,8 @@ fn check_caps_and_security(rail: &RailFile, ctx: &CheckContext, diags: &mut Vec<
             }
             let is_wildcard = edge.get("wildcard").and_then(Json::as_bool).unwrap_or(false);
             let is_privileged = edge.get("privileged").and_then(Json::as_bool).unwrap_or(false);
-            let is_declassified = edge.get("declassified").and_then(Json::as_bool).unwrap_or(false);
+            // Policy boundary: binding evidence is factual dataflow only; producers cannot
+            // self-declassify tainted sinks (Air Rail policy alone authorizes declassification).
             let sink = edge.get("sink").and_then(Json::as_str).unwrap_or("");
             if is_wildcard && is_privileged {
                 diags.push(Diagnostic::err_id(
@@ -924,12 +925,10 @@ fn check_caps_and_security(rail: &RailFile, ctx: &CheckContext, diags: &mut Vec<
                     ),
                 ));
             }
-            if !is_declassified
-                && matches!(
-                    sink,
-                    "raw_html" | "inner_html" | "unsafe_html" | "eval" | "url_href" | "log" | "error" | "telemetry"
-                )
-            {
+            if matches!(
+                sink,
+                "raw_html" | "inner_html" | "unsafe_html" | "eval" | "url_href" | "log" | "error" | "telemetry"
+            ) {
                 let from_untrusted = untrusted_paths.iter().any(|u| {
                     let u_leaf = u.rsplit('.').next().unwrap_or(u);
                     let f_leaf = from.rsplit('.').next().unwrap_or(from);
@@ -963,6 +962,37 @@ fn check_caps_and_security(rail: &RailFile, ctx: &CheckContext, diags: &mut Vec<
                         ),
                     ));
                 }
+            }
+        }
+    }
+
+    // Enforce closed-mode evidence coverage & manifest completeness when `--require-binding-evidence`
+    // or `binding.evidence.v1` documents are supplied!
+    if rail.mode == RailMode::Closed {
+        if ctx.require_binding_evidence && ctx.binding_evidences.is_empty() {
+            diags.push(Diagnostic::incomplete(
+                "RAIL-BINDING-INCOMPLETE",
+                rail.span.line,
+                "binding:missing_required_evidence".to_string(),
+                "--require-binding-evidence requires at least one `binding.evidence.v1` document in closed mode".to_string(),
+            ));
+        }
+        if !ctx.binding_evidences.is_empty() {
+            if ctx.ui_manifests.is_empty() {
+                diags.push(Diagnostic::incomplete(
+                    "RAIL-BINDING-INCOMPLETE",
+                    rail.span.line,
+                    "binding:missing_ui_manifest".to_string(),
+                    "closed-mode `binding.evidence.v1` verification requires `--ui <ui.manifest.v1.json>`".to_string(),
+                ));
+            }
+            if ctx.machine_manifests.is_empty() {
+                diags.push(Diagnostic::incomplete(
+                    "RAIL-BINDING-INCOMPLETE",
+                    rail.span.line,
+                    "binding:missing_machine_manifest".to_string(),
+                    "closed-mode `binding.evidence.v1` verification requires `--machine <machine.manifest.v1.json>`".to_string(),
+                ));
             }
         }
     }
@@ -1168,18 +1198,31 @@ fn lookup_port(comp: &Json, port: &str) -> Option<PortInfo> {
     Some(PortInfo { kind, states })
 }
 
-/// Collect required ports from target manifest (`ports[p].required == true`).
+/// Collect required ports with their declared kind (`"signal" | "slot" | "prop" | "variant"`).
 /// Zero hardcoded HTML/DOM tag names inside `airail-core`.
-fn required_ports(comp: &Json) -> Vec<String> {
+fn required_ports_with_kind(comp: &Json) -> Vec<(String, String)> {
     let mut out = Vec::new();
     if let Some(ports) = comp.get("ports").and_then(Json::as_obj) {
         for (name, p) in ports {
             if p.get("required").and_then(Json::as_bool) == Some(true) {
-                out.push(name.clone());
+                let kind = p
+                    .get("kind")
+                    .and_then(Json::as_str)
+                    .unwrap_or("prop")
+                    .to_string();
+                out.push((name.clone(), kind));
             }
         }
     }
     out
+}
+
+fn port_kind_bucket(kind: &str) -> &'static str {
+    match kind {
+        "signal" => "signal",
+        "slot" | "extern" => "slot",
+        _ => "prop",
+    }
 }
 
 /// Look up an encapsulated component-level signal port in `ui.manifest.v1`
@@ -1481,6 +1524,422 @@ fn check_mounts(rail: &RailFile, ctx: &CheckContext, diags: &mut Vec<Diagnostic>
         }
     }
 
+    // Verify EVERY `binding.evidence.v1` document INDEPENDENTLY (strictly isolated per document
+    // so two partial targets — e.g. React + DOM — can NEVER combine into a false PASS, even when
+    // an inline `.rail` mount also exists for that component!).
+    if rail.mode == RailMode::Closed && !ctx.binding_evidences.is_empty() {
+        if ui_components.is_empty() {
+            diags.push(Diagnostic::incomplete(
+                "RAIL-BINDING-INCOMPLETE",
+                rail.span.line,
+                "binding:empty_ui_components".to_string(),
+                "closed-mode `binding.evidence.v1` verification requires at least one declared component in `ui.manifest.v1`".to_string(),
+            ));
+        }
+        if machine_ctxs.is_empty() {
+            diags.push(Diagnostic::incomplete(
+                "RAIL-BINDING-INCOMPLETE",
+                rail.span.line,
+                "binding:empty_machine_contexts".to_string(),
+                "closed-mode `binding.evidence.v1` verification requires at least one declared context in `machine.manifest.v1`".to_string(),
+            ));
+        }
+    }
+
+    // Track per-component wired ports via SET INTERSECTION across documents for inline `.rail`
+    // mount fallback so two partial documents can NEVER union into a PASS!
+    let mut evidence_docs_by_comp: BTreeMap<String, Vec<BTreeMap<&'static str, BTreeSet<String>>>> =
+        BTreeMap::new();
+
+    // Pre-collect inline `.rail` mount wired ports per component so an inline mount + a complete
+    // evidence doc collaborate cleanly without ever leaking across separate evidence docs.
+    let mut inline_wired_by_comp: BTreeMap<(String, &'static str), BTreeSet<String>> =
+        BTreeMap::new();
+    for mb in &rail.mounts {
+        for item in &mb.items {
+            match item {
+                MountItem::Binding { port, .. } => {
+                    inline_wired_by_comp
+                        .entry((mb.component.clone(), "prop"))
+                        .or_default()
+                        .insert(port.clone());
+                }
+                MountItem::Signal { signal, .. } => {
+                    inline_wired_by_comp
+                        .entry((mb.component.clone(), "signal"))
+                        .or_default()
+                        .insert(signal.clone());
+                }
+                MountItem::Each { port, .. } => {
+                    inline_wired_by_comp
+                        .entry((mb.component.clone(), "slot"))
+                        .or_default()
+                        .insert(port.clone());
+                }
+                MountItem::SubMount(sub) => {
+                    if let Some(at) = &sub.at {
+                        inline_wired_by_comp
+                            .entry((mb.component.clone(), "slot"))
+                            .or_default()
+                            .insert(at.clone());
+                    }
+                }
+                MountItem::WhenMount { mount, .. } => {
+                    if let Some(at) = &mount.at {
+                        inline_wired_by_comp
+                            .entry((mb.component.clone(), "slot"))
+                            .or_default()
+                            .insert(at.clone());
+                    }
+                }
+                MountItem::MatchMount { at, .. } => {
+                    inline_wired_by_comp
+                        .entry((mb.component.clone(), "slot"))
+                        .or_default()
+                        .insert(at.clone());
+                }
+            }
+        }
+    }
+
+    for (doc_idx, binding) in ctx.binding_evidences.iter().enumerate() {
+        let root_comp_opt = binding
+            .get("component")
+            .and_then(Json::as_str)
+            .filter(|s| !s.trim().is_empty());
+
+        // Document-scoped instance table: instance_id -> declared component_name.
+        let mut doc_instances: BTreeMap<String, String> = BTreeMap::new();
+        let mut has_explicit_instances = false;
+        if let Some(insts_val) = binding.get("mounted_instances") {
+            let Some(insts) = insts_val.as_arr() else {
+                if rail.mode == RailMode::Closed {
+                    diags.push(Diagnostic::incomplete(
+                        "RAIL-BINDING-INCOMPLETE",
+                        rail.span.line,
+                        format!("binding[{doc_idx}]:invalid_mounted_instances"),
+                        format!(
+                            "binding.evidence.v1 #{doc_idx} `mounted_instances` must be an array"
+                        ),
+                    ));
+                }
+                continue;
+            };
+            if !insts.is_empty() {
+                has_explicit_instances = true;
+                for (ii, inst) in insts.iter().enumerate() {
+                    let comp_opt = inst
+                        .get("component")
+                        .and_then(Json::as_str)
+                        .filter(|s| !s.trim().is_empty());
+                    let id_opt = inst
+                        .get("instance")
+                        .and_then(Json::as_str)
+                        .filter(|s| !s.trim().is_empty());
+                    match (id_opt, comp_opt) {
+                        (Some(inst_id), Some(comp)) => {
+                            if let Some(prev) =
+                                doc_instances.insert(inst_id.to_string(), comp.to_string())
+                            {
+                                diags.push(Diagnostic::err_id(
+                                    "RAIL-MOUNT-UI",
+                                    rail.span.line,
+                                    comp,
+                                    Some(inst_id.to_string()),
+                                    format!("binding[{doc_idx}]:duplicate_instance:{inst_id}"),
+                                    format!(
+                                        "binding.evidence.v1 #{doc_idx} declares duplicate instance '{inst_id}' (was '{prev}', redefined as '{comp}')"
+                                    ),
+                                ));
+                            }
+                        }
+                        _ => {
+                            if rail.mode == RailMode::Closed {
+                                diags.push(Diagnostic::incomplete(
+                                    "RAIL-BINDING-INCOMPLETE",
+                                    rail.span.line,
+                                    format!("binding[{doc_idx}]:malformed_instance[{ii}]"),
+                                    format!(
+                                        "binding.evidence.v1 #{doc_idx} `mounted_instances[{ii}]` must declare non-empty `instance` and `component` strings"
+                                    ),
+                                ));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        // Authoritative root identity check: root `component` MUST match if `mounted_instances`
+        // declares an entry under the root ID, and MUST itself exist in `ui.manifest.v1`!
+        if let Some(root_comp) = root_comp_opt {
+            if let Some(existing) = doc_instances.get(root_comp) {
+                if existing != root_comp {
+                    diags.push(Diagnostic::err_id(
+                        "RAIL-MOUNT-UI",
+                        rail.span.line,
+                        root_comp,
+                        Some(existing.clone()),
+                        format!("binding[{doc_idx}]:root_conflict:{root_comp}:{existing}"),
+                        format!(
+                            "binding.evidence.v1 #{doc_idx} root component '{root_comp}' conflicts with `mounted_instances` entry mapping '{root_comp}' to '{existing}'"
+                        ),
+                    ));
+                }
+            } else {
+                doc_instances.insert(root_comp.to_string(), root_comp.to_string());
+            }
+            if !ui_components.is_empty() && !ui_components.contains_key(root_comp) {
+                diags.push(Diagnostic::err_id(
+                    "RAIL-MOUNT-UI",
+                    rail.span.line,
+                    root_comp,
+                    None,
+                    format!("binding[{doc_idx}]:root_missing_ui:{root_comp}"),
+                    format!(
+                        "binding.evidence.v1 #{doc_idx} root component '{root_comp}' not found in ui.manifest.v1"
+                    ),
+                ));
+            }
+        }
+
+        // Document-scoped wired port index: (instance_id, component_name, kind_bucket) -> ports.
+        let mut doc_wired: BTreeMap<(String, String, &'static str), BTreeSet<String>> =
+            BTreeMap::new();
+        let mut doc_root_wired_by_bucket: BTreeMap<&'static str, BTreeSet<String>> =
+            BTreeMap::new();
+
+        if let Some(edges) = binding.get("edges").and_then(Json::as_arr) {
+            for edge in edges {
+                let kind = edge.get("kind").and_then(Json::as_str).unwrap_or("prop");
+                let bucket = port_kind_bucket(kind);
+                let from = edge.get("from").and_then(Json::as_str).unwrap_or("");
+                let to = edge.get("to").and_then(Json::as_str).unwrap_or("");
+                let explicit_inst = edge
+                    .get("instance")
+                    .and_then(Json::as_str)
+                    .filter(|s| !s.trim().is_empty());
+
+                if bucket == "signal" {
+                    if let Some((endpoint_comp, port)) = from.split_once('.') {
+                        let inst_key = explicit_inst.unwrap_or(endpoint_comp);
+                        let expected_comp = doc_instances
+                            .get(inst_key)
+                            .map(String::as_str)
+                            .or(if !has_explicit_instances {
+                                root_comp_opt
+                            } else {
+                                None
+                            });
+                        if let Some(exp) = expected_comp {
+                            if endpoint_comp != exp {
+                                diags.push(Diagnostic::err_id(
+                                    "RAIL-MOUNT-UI",
+                                    rail.span.line,
+                                    endpoint_comp,
+                                    Some(port.to_string()),
+                                    format!(
+                                        "binding[{doc_idx}]:{inst_key}:endpoint_mismatch:{endpoint_comp}:{exp}"
+                                    ),
+                                    format!(
+                                        "binding.evidence.v1 signal '{from}' targets component '{endpoint_comp}', which does not match declared instance '{inst_key}' component '{exp}'"
+                                    ),
+                                ));
+                            } else {
+                                doc_wired
+                                    .entry((inst_key.to_string(), exp.to_string(), "signal"))
+                                    .or_default()
+                                    .insert(port.to_string());
+                                if Some(exp) == root_comp_opt && inst_key == exp {
+                                    doc_root_wired_by_bucket
+                                        .entry("signal")
+                                        .or_default()
+                                        .insert(port.to_string());
+                                }
+                            }
+                        } else if has_explicit_instances {
+                            diags.push(Diagnostic::err_id(
+                                "RAIL-MOUNT-UI",
+                                rail.span.line,
+                                endpoint_comp,
+                                Some(port.to_string()),
+                                format!("binding[{doc_idx}]:undeclared_instance:{inst_key}"),
+                                format!(
+                                    "binding.evidence.v1 edge '{from} -> {to}' references undeclared instance '{inst_key}'"
+                                ),
+                            ));
+                        }
+                    }
+                    // Independently verify the target fact exists in `machine.manifest.v1`.
+                    if !machine_ctxs.is_empty() && !to.trim().is_empty() {
+                        let fact_exists = if let Some((ctx_name, fact_name)) = to.split_once('.') {
+                            machine_ctxs
+                                .get(ctx_name)
+                                .and_then(|mc| mc.get("in_facts"))
+                                .and_then(Json::as_arr)
+                                .map(|arr| {
+                                    arr.iter().any(|f| {
+                                        f.get("name").and_then(Json::as_str) == Some(fact_name)
+                                    })
+                                })
+                                .unwrap_or(false)
+                        } else {
+                            machine_ctxs.values().any(|mc| {
+                                mc.get("in_facts")
+                                    .and_then(Json::as_arr)
+                                    .map(|arr| {
+                                        arr.iter().any(|f| {
+                                            f.get("name").and_then(Json::as_str) == Some(to)
+                                        })
+                                    })
+                                    .unwrap_or(false)
+                            })
+                        };
+                        if !fact_exists {
+                            let comp_subject = explicit_inst.or(root_comp_opt).unwrap_or("binding");
+                            diags.push(Diagnostic::err_id(
+                                "RAIL-MOUNT-EVENT",
+                                rail.span.line,
+                                comp_subject,
+                                Some(to.to_string()),
+                                format!("binding[{doc_idx}]:{comp_subject}:missing_fact:{to}"),
+                                format!(
+                                    "binding.evidence.v1 signal '{from} -> {to}' targets undeclared machine fact '{to}'"
+                                ),
+                            ));
+                        }
+                    }
+                } else if kind != "signal_arg"
+                    && let Some((endpoint_comp, port)) = to.split_once('.')
+                {
+                    let inst_key = explicit_inst.unwrap_or(endpoint_comp);
+                    let expected_comp = doc_instances
+                        .get(inst_key)
+                        .map(String::as_str)
+                        .or(if !has_explicit_instances {
+                            root_comp_opt
+                        } else {
+                            None
+                        });
+                    if let Some(exp) = expected_comp {
+                        if endpoint_comp != exp {
+                            diags.push(Diagnostic::err_id(
+                                "RAIL-MOUNT-UI",
+                                rail.span.line,
+                                endpoint_comp,
+                                Some(port.to_string()),
+                                format!(
+                                    "binding[{doc_idx}]:{inst_key}:prop_endpoint_mismatch:{endpoint_comp}:{exp}"
+                                ),
+                                format!(
+                                    "binding.evidence.v1 {kind} edge '{from} -> {to}' targets component '{endpoint_comp}', which does not match declared instance '{inst_key}' component '{exp}'"
+                                ),
+                            ));
+                        } else {
+                            doc_wired
+                                .entry((inst_key.to_string(), exp.to_string(), bucket))
+                                .or_default()
+                                .insert(port.to_string());
+                            if Some(exp) == root_comp_opt && inst_key == exp {
+                                doc_root_wired_by_bucket
+                                    .entry(bucket)
+                                    .or_default()
+                                    .insert(port.to_string());
+                            }
+                        }
+                    } else if has_explicit_instances {
+                        diags.push(Diagnostic::err_id(
+                            "RAIL-MOUNT-UI",
+                            rail.span.line,
+                            endpoint_comp,
+                            Some(port.to_string()),
+                            format!("binding[{doc_idx}]:undeclared_prop_instance:{inst_key}"),
+                            format!(
+                                "binding.evidence.v1 {kind} edge '{from} -> {to}' references undeclared instance '{inst_key}'"
+                            ),
+                        ));
+                    }
+                }
+            }
+        }
+
+        if let Some(rc) = root_comp_opt {
+            evidence_docs_by_comp
+                .entry(rc.to_string())
+                .or_default()
+                .push(doc_root_wired_by_bucket);
+        }
+
+        // Verify EVERY declared component instance in THIS document independently — including
+        // root components that also have inline `.rail` mounts (combining ONLY this document's
+        // edges with inline `.rail` bindings, NEVER with another evidence document!).
+        for (inst_id, comp_name) in &doc_instances {
+            if !ui_components.is_empty() && !ui_components.contains_key(comp_name) {
+                diags.push(Diagnostic::err_id(
+                    "RAIL-MOUNT-UI",
+                    rail.span.line,
+                    comp_name,
+                    None,
+                    format!("binding[{doc_idx}]:{inst_id}:missing_ui:{comp_name}"),
+                    format!(
+                        "binding.evidence.v1 component '{comp_name}' (instance '{inst_id}') not found in ui.manifest.v1"
+                    ),
+                ));
+                continue;
+            }
+            if rail.mode != RailMode::Closed {
+                continue;
+            }
+            if let Some(ui_comp) = ui_components.get(comp_name).copied() {
+                for (req, req_kind) in required_ports_with_kind(ui_comp) {
+                    let bucket = port_kind_bucket(&req_kind);
+                    let wired_in_doc = doc_wired
+                        .get(&(inst_id.clone(), comp_name.clone(), bucket))
+                        .map(|s| s.contains(&req))
+                        .unwrap_or(false);
+                    let wired_inline = inst_id == comp_name
+                        && inline_wired_by_comp
+                            .get(&(comp_name.clone(), bucket))
+                            .map(|s| s.contains(&req))
+                            .unwrap_or(false);
+                    if !wired_in_doc && !wired_inline {
+                        diags.push(Diagnostic::err_id(
+                            "RAIL-DEAD-CONTROL",
+                            rail.span.line,
+                            comp_name,
+                            Some(req.clone()),
+                            format!("binding[{doc_idx}]:{inst_id}:dead_control:{req}"),
+                            format!(
+                                "required {req_kind} port '{req}' on '{comp_name}' (instance '{inst_id}') is not wired with a matching '{bucket}' edge in binding.evidence.v1 #{doc_idx} (dead control)"
+                            ),
+                        ));
+                    }
+                }
+            }
+        }
+    }
+
+    // Build intersection across all evidence documents for each root component so inline `.rail`
+    // mounts only credit a port as evidence-wired when EVERY evidence document for that component
+    // wires it!
+    let mut evidence_wired_by_comp: BTreeMap<(String, &'static str), BTreeSet<String>> =
+        BTreeMap::new();
+    for (comp, docs) in &evidence_docs_by_comp {
+        for bucket in ["signal", "prop", "slot"] {
+            let mut iter = docs.iter();
+            if let Some(first) = iter.next() {
+                let mut common: BTreeSet<String> =
+                    first.get(bucket).cloned().unwrap_or_default();
+                for other in iter {
+                    let other_set = other.get(bucket);
+                    common.retain(|p| other_set.map(|s| s.contains(p)).unwrap_or(false));
+                }
+                if !common.is_empty() {
+                    evidence_wired_by_comp.insert((comp.clone(), bucket), common);
+                }
+            }
+        }
+    }
+
     let mut active_stack: Vec<String> = Vec::new();
     for mb in &rail.mounts {
         check_mount_block(
@@ -1489,18 +1948,21 @@ fn check_mounts(rail: &RailFile, ctx: &CheckContext, diags: &mut Vec<Diagnostic>
             &[],
             &ui_components,
             &machine_ctxs,
+            &evidence_wired_by_comp,
             &mut active_stack,
             diags,
         );
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn check_mount_block(
     rail: &RailFile,
     mb: &MountBlock,
     inherited_machines: &[String],
     ui_components: &BTreeMap<String, &Json>,
     machine_ctxs: &BTreeMap<String, &Json>,
+    evidence_wired: &BTreeMap<(String, &'static str), BTreeSet<String>>,
     active_stack: &mut Vec<String>,
     diags: &mut Vec<Diagnostic>,
 ) {
@@ -1964,8 +2426,13 @@ fn check_mount_block(
                     if rail.mode == RailMode::Closed
                         && let Some(ac) = arm_comp
                     {
-                        for req in required_ports(ac) {
-                            if !arm_wired.contains(&req) {
+                        for (req, req_kind) in required_ports_with_kind(ac) {
+                            let bucket = port_kind_bucket(&req_kind);
+                            let wired_in_evidence = evidence_wired
+                                .get(&(arm.target.clone(), bucket))
+                                .map(|s| s.contains(&req))
+                                .unwrap_or(false);
+                            if !arm_wired.contains(&req) && !wired_in_evidence {
                                 diags.push(Diagnostic::err_id(
                                     "RAIL-DEAD-CONTROL",
                                     arm.span.line,
@@ -2004,6 +2471,7 @@ fn check_mount_block(
                     eff_machines,
                     ui_components,
                     machine_ctxs,
+                    evidence_wired,
                     active_stack,
                     diags,
                 );
@@ -2031,6 +2499,7 @@ fn check_mount_block(
                     eff_machines,
                     ui_components,
                     machine_ctxs,
+                    evidence_wired,
                     active_stack,
                     diags,
                 );
@@ -2105,6 +2574,7 @@ fn check_mount_block(
                         eff_machines,
                         ui_components,
                         machine_ctxs,
+                        evidence_wired,
                         active_stack,
                         diags,
                     );
@@ -2116,8 +2586,13 @@ fn check_mount_block(
     if rail.mode == RailMode::Closed
         && let Some(comp) = ui_comp
     {
-        for req in required_ports(comp) {
-            if !wired_ports.contains(&req) {
+        for (req, req_kind) in required_ports_with_kind(comp) {
+            let bucket = port_kind_bucket(&req_kind);
+            let wired_in_evidence = evidence_wired
+                .get(&(mb.component.clone(), bucket))
+                .map(|s| s.contains(&req))
+                .unwrap_or(false);
+            if !wired_ports.contains(&req) && !wired_in_evidence {
                 diags.push(Diagnostic::err_id(
                     "RAIL-DEAD-CONTROL",
                     mb.span.line,

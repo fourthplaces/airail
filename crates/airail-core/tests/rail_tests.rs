@@ -1417,9 +1417,23 @@ rail app (version: v1, host: "h/v1", mode: closed) {
         }}"#
     ))
     .unwrap();
+    let settings_ui = json::parse_json(r#"{
+        "schema": "ui.manifest.v1",
+        "components": {
+            "SettingsPanel": { "ports": { "title": { "kind": "prop" } } }
+        }
+    }"#).unwrap();
+    let settings_mach = json::parse_json(r#"{
+        "schema": "machine.manifest.v1",
+        "context": "settings",
+        "machines": { "flow": { "states": ["ready"] } },
+        "views": { "ui": { "pub": true, "type": "SettingsUi", "fields": { "displayName": "string" } } }
+    }"#).unwrap();
     let rep_clean = checker::check_rail(
         &rail,
         &checker::CheckContext {
+            ui_manifests: vec![settings_ui],
+            machine_manifests: vec![settings_mach],
             binding_evidences: vec![clean_binding],
             provenance_base_dir: Some(dir.clone()),
             ..Default::default()
@@ -1554,7 +1568,8 @@ rail app (version: v1, host: "h/v1", mode: closed) {
     let ui_ws = json::parse_json(r#"{
         "schema": "ui.manifest.v1",
         "components": {
-            "Workspace": { "ports": { "title": { "kind": "prop" } } }
+            "Workspace": { "ports": { "title": { "kind": "prop" } } },
+            "OtherPanel": { "ports": { "title": { "kind": "prop" } } }
         }
     }"#).unwrap();
     let mach_ws = json::parse_json(r#"{
@@ -1659,6 +1674,531 @@ rail ws_app (version: v1, host: "h/v1", mode: closed) {
         },
     );
     assert_eq!(rep_ws.outcome, checker::CheckOutcome::Pass, "{:?}", rep_ws.diagnostics);
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn binding_evidence_replaces_rail_mounts_for_dead_control_and_ignores_producer_declassified() {
+    let dir = std::env::temp_dir().join(format!("airail_wave401_test_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let pcm_path = dir.join("AddStyleForm.pcm");
+    let pcm_bytes = b"mount AddStyleForm to styles.flow {\n  title <- ui.title\n  on submit -> styles.createStyle\n}\n";
+    std::fs::write(&pcm_path, pcm_bytes).unwrap();
+    let pcm_sha = airail_core::sha256::sha256_hex(pcm_bytes);
+
+    let ui = json::parse_json(r#"{
+        "schema": "ui.manifest.v1",
+        "components": {
+            "ParentShell": {
+                "ports": {
+                    "formSlot": { "kind": "slot" }
+                }
+            },
+            "AddStyleForm": {
+                "ports": {
+                    "title": { "kind": "prop" },
+                    "previewHtml": { "kind": "prop" },
+                    "submit": { "kind": "signal", "event": "press", "params": {}, "required": true }
+                }
+            }
+        }
+    }"#).unwrap();
+    let mach = json::parse_json(r#"{
+        "schema": "machine.manifest.v1",
+        "context": "styles",
+        "in_facts": [{ "name": "createStyle", "fields": {} }],
+        "machines": { "flow": { "states": ["ready"] } },
+        "views": {
+            "ui": { "pub": true, "type": "StylesUi", "fields": { "title": "string", "rawHtml": "string" } }
+        }
+    }"#).unwrap();
+    // Policy-only app.rail with ZERO mount blocks!
+    let policy_only_rail = parser::parse_rail(r#"
+rail policy_only (version: v1, host: "h/v1", mode: closed) {
+  cap {
+    taint untrusted: [styles.ui.rawHtml]
+  }
+}
+"#).unwrap();
+
+    // 1. Standalone .pcm evidence wiring the required `submit` signal -> PASS with zero .rail mounts!
+    let complete_ev = json::parse_json(&format!(
+        r#"{{
+            "schema": "binding.evidence.v1",
+            "producer": "paperclip-mount",
+            "component": "AddStyleForm",
+            "complete": true,
+            "provenance": {{ "inputs": [{{ "path": "AddStyleForm.pcm", "sha256": "sha256:{pcm_sha}" }}] }},
+            "mounted_instances": [{{ "instance": "AddStyleForm", "component": "AddStyleForm" }}],
+            "edges": [
+                {{ "instance": "AddStyleForm", "kind": "prop", "from": "styles.ui.title", "to": "AddStyleForm.title", "wildcard": false, "privileged": false }},
+                {{ "instance": "AddStyleForm", "kind": "signal", "from": "AddStyleForm.submit", "to": "styles.createStyle", "wildcard": false, "privileged": false }}
+            ]
+        }}"#
+    )).unwrap();
+    let rep_ok = checker::check_rail(
+        &policy_only_rail,
+        &checker::CheckContext {
+            ui_manifests: vec![ui.clone()],
+            machine_manifests: vec![mach.clone()],
+            binding_evidences: vec![complete_ev],
+            provenance_base_dir: Some(dir.clone()),
+            require_binding_evidence: true,
+            ..Default::default()
+        },
+    );
+    assert_eq!(rep_ok.outcome, checker::CheckOutcome::Pass, "{:?}", rep_ok.diagnostics);
+
+    // 2. Omitting the required `submit` signal in .pcm evidence -> FAIL RAIL-DEAD-CONTROL!
+    let dead_ev = json::parse_json(&format!(
+        r#"{{
+            "schema": "binding.evidence.v1",
+            "producer": "paperclip-mount",
+            "component": "AddStyleForm",
+            "complete": true,
+            "provenance": {{ "inputs": [{{ "path": "AddStyleForm.pcm", "sha256": "sha256:{pcm_sha}" }}] }},
+            "edges": [
+                {{ "kind": "prop", "from": "styles.ui.title", "to": "AddStyleForm.title", "wildcard": false, "privileged": false }}
+            ]
+        }}"#
+    )).unwrap();
+    let rep_dead = checker::check_rail(
+        &policy_only_rail,
+        &checker::CheckContext {
+            ui_manifests: vec![ui.clone()],
+            machine_manifests: vec![mach.clone()],
+            binding_evidences: vec![dead_ev],
+            provenance_base_dir: Some(dir.clone()),
+            require_binding_evidence: true,
+            ..Default::default()
+        },
+    );
+    assert_eq!(rep_dead.outcome, checker::CheckOutcome::Fail, "{:?}", rep_dead.diagnostics);
+    assert!(
+        rep_dead.diagnostics.iter().any(|d| d.code == "RAIL-DEAD-CONTROL"),
+        "expected RAIL-DEAD-CONTROL, got: {:?}",
+        rep_dead.diagnostics
+    );
+
+    // 3. Required signal misrepresented by a `prop` or `extern` slot edge MUST still fail RAIL-DEAD-CONTROL!
+    for wrong_kind in ["prop", "extern"] {
+        let wrong_kind_ev = json::parse_json(&format!(
+            r#"{{
+                "schema": "binding.evidence.v1",
+                "producer": "paperclip-mount",
+                "component": "AddStyleForm",
+                "complete": true,
+                "provenance": {{ "inputs": [{{ "path": "AddStyleForm.pcm", "sha256": "sha256:{pcm_sha}" }}] }},
+                "edges": [
+                    {{ "kind": "{wrong_kind}", "from": "styles.ui.title", "to": "AddStyleForm.submit", "wildcard": false, "privileged": false }}
+                ]
+            }}"#
+        )).unwrap();
+        let rep_wk = checker::check_rail(
+            &policy_only_rail,
+            &checker::CheckContext {
+                ui_manifests: vec![ui.clone()],
+                machine_manifests: vec![mach.clone()],
+                binding_evidences: vec![wrong_kind_ev],
+                provenance_base_dir: Some(dir.clone()),
+                require_binding_evidence: true,
+                ..Default::default()
+            },
+        );
+        assert_eq!(rep_wk.outcome, checker::CheckOutcome::Fail, "{wrong_kind}: {:?}", rep_wk.diagnostics);
+        assert!(
+            rep_wk.diagnostics.iter().any(|d| d.code == "RAIL-DEAD-CONTROL"),
+            "wrong kind '{wrong_kind}' must not satisfy required signal: {:?}",
+            rep_wk.diagnostics
+        );
+    }
+
+    // 4. Signal targeting nonexistent machine fact MUST fail RAIL-MOUNT-EVENT!
+    let bad_fact_ev = json::parse_json(&format!(
+        r#"{{
+            "schema": "binding.evidence.v1",
+            "producer": "paperclip-mount",
+            "component": "AddStyleForm",
+            "complete": true,
+            "provenance": {{ "inputs": [{{ "path": "AddStyleForm.pcm", "sha256": "sha256:{pcm_sha}" }}] }},
+            "edges": [
+                {{ "kind": "signal", "from": "AddStyleForm.submit", "to": "styles.nonexistentFact", "wildcard": false, "privileged": false }}
+            ]
+        }}"#
+    )).unwrap();
+    let rep_bf = checker::check_rail(
+        &policy_only_rail,
+        &checker::CheckContext {
+            ui_manifests: vec![ui.clone()],
+            machine_manifests: vec![mach.clone()],
+            binding_evidences: vec![bad_fact_ev],
+            provenance_base_dir: Some(dir.clone()),
+            require_binding_evidence: true,
+            ..Default::default()
+        },
+    );
+    assert_eq!(rep_bf.outcome, checker::CheckOutcome::Fail, "{:?}", rep_bf.diagnostics);
+    assert!(
+        rep_bf.diagnostics.iter().any(|d| d.code == "RAIL-MOUNT-EVENT"),
+        "expected RAIL-MOUNT-EVENT for unknown fact: {:?}",
+        rep_bf.diagnostics
+    );
+
+    // 5. Nested mounted instance missing required signals MUST fail RAIL-DEAD-CONTROL!
+    let nested_dead_ev = json::parse_json(&format!(
+        r#"{{
+            "schema": "binding.evidence.v1",
+            "producer": "paperclip-mount",
+            "component": "ParentShell",
+            "complete": true,
+            "provenance": {{ "inputs": [{{ "path": "AddStyleForm.pcm", "sha256": "sha256:{pcm_sha}" }}] }},
+            "mounted_instances": [
+                {{ "instance": "ParentShell", "component": "ParentShell" }},
+                {{ "instance": "ParentShell.when[formSlot].AddStyleForm", "component": "AddStyleForm" }}
+            ],
+            "edges": [
+                {{ "instance": "ParentShell.when[formSlot].AddStyleForm", "kind": "prop", "from": "styles.ui.title", "to": "AddStyleForm.title", "wildcard": false, "privileged": false }}
+            ]
+        }}"#
+    )).unwrap();
+    let rep_nested = checker::check_rail(
+        &policy_only_rail,
+        &checker::CheckContext {
+            ui_manifests: vec![ui.clone()],
+            machine_manifests: vec![mach.clone()],
+            binding_evidences: vec![nested_dead_ev],
+            provenance_base_dir: Some(dir.clone()),
+            require_binding_evidence: true,
+            ..Default::default()
+        },
+    );
+    assert_eq!(rep_nested.outcome, checker::CheckOutcome::Fail, "{:?}", rep_nested.diagnostics);
+    assert!(
+        rep_nested.diagnostics.iter().any(|d| d.code == "RAIL-DEAD-CONTROL" && d.subject.as_deref() == Some("AddStyleForm")),
+        "nested child missing required signal must fail RAIL-DEAD-CONTROL: {:?}",
+        rep_nested.diagnostics
+    );
+
+    // 6. Unknown component in binding.evidence.v1 MUST fail RAIL-MOUNT-UI!
+    let unknown_comp_ev = json::parse_json(&format!(
+        r#"{{
+            "schema": "binding.evidence.v1",
+            "producer": "paperclip-mount",
+            "component": "GhostComponent",
+            "complete": true,
+            "provenance": {{ "inputs": [{{ "path": "AddStyleForm.pcm", "sha256": "sha256:{pcm_sha}" }}] }},
+            "edges": [
+                {{ "kind": "prop", "from": "styles.ui.title", "to": "GhostComponent.title", "wildcard": false, "privileged": false }}
+            ]
+        }}"#
+    )).unwrap();
+    let rep_unk = checker::check_rail(
+        &policy_only_rail,
+        &checker::CheckContext {
+            ui_manifests: vec![ui.clone()],
+            machine_manifests: vec![mach.clone()],
+            binding_evidences: vec![unknown_comp_ev],
+            provenance_base_dir: Some(dir.clone()),
+            require_binding_evidence: true,
+            ..Default::default()
+        },
+    );
+    assert_eq!(rep_unk.outcome, checker::CheckOutcome::Fail, "{:?}", rep_unk.diagnostics);
+    assert!(
+        rep_unk.diagnostics.iter().any(|d| d.code == "RAIL-MOUNT-UI"),
+        "unknown component in binding.evidence.v1 must fail RAIL-MOUNT-UI: {:?}",
+        rep_unk.diagnostics
+    );
+
+    // 7. Producer-supplied `declassified: true` on untrusted sink edge MUST be ignored!
+    let self_declassified_ev = json::parse_json(&format!(
+        r#"{{
+            "schema": "binding.evidence.v1",
+            "producer": "paperclip-mount",
+            "component": "AddStyleForm",
+            "complete": true,
+            "provenance": {{ "inputs": [{{ "path": "AddStyleForm.pcm", "sha256": "sha256:{pcm_sha}" }}] }},
+            "edges": [
+                {{ "kind": "prop", "from": "styles.ui.rawHtml", "to": "AddStyleForm.previewHtml", "sink": "raw_html", "declassified": true, "wildcard": false, "privileged": false }},
+                {{ "kind": "signal", "from": "AddStyleForm.submit", "to": "styles.createStyle", "wildcard": false, "privileged": false }}
+            ]
+        }}"#
+    )).unwrap();
+    let rep_taint = checker::check_rail(
+        &policy_only_rail,
+        &checker::CheckContext {
+            ui_manifests: vec![ui],
+            machine_manifests: vec![mach],
+            binding_evidences: vec![self_declassified_ev],
+            provenance_base_dir: Some(dir.clone()),
+            require_binding_evidence: true,
+            ..Default::default()
+        },
+    );
+    assert_eq!(rep_taint.outcome, checker::CheckOutcome::Fail, "{:?}", rep_taint.diagnostics);
+    assert!(
+        rep_taint.diagnostics.iter().any(|d| d.code == "RAIL-TAINT-UI-SINK"),
+        "producer-supplied declassified: true must not bypass RAIL-TAINT-UI-SINK: {:?}",
+        rep_taint.diagnostics
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn airail_isolates_documents_validates_endpoints_and_requires_closed_mode_inputs() {
+    let dir = std::env::temp_dir().join(format!("airail_wave403_p0a_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let pcm_bytes = b"mount Form to app.flow {\n  on a -> doA\n  on b -> doB\n}\n";
+    std::fs::write(dir.join("Form.pcm"), pcm_bytes).unwrap();
+    let pcm_sha = airail_core::sha256::sha256_hex(pcm_bytes);
+
+    let ui = json::parse_json(r#"{
+        "schema": "ui.manifest.v1",
+        "components": {
+            "Form": {
+                "ports": {
+                    "a": { "kind": "signal", "required": true },
+                    "b": { "kind": "signal", "required": true }
+                }
+            }
+        }
+    }"#).unwrap();
+    let mach = json::parse_json(r#"{
+        "schema": "machine.manifest.v1",
+        "context": "app",
+        "machines": { "flow": { "states": ["ready"] } },
+        "in_facts": [
+            { "name": "doA", "fields": {} },
+            { "name": "doB", "fields": {} }
+        ],
+        "views": {}
+    }"#).unwrap();
+    let rail = parser::parse_rail(r#"rail p (version: v1, host: "h/v1", mode: closed) {}"#).unwrap();
+
+    // 1. Two individually failing evidence docs (React has only `a`, DOM has only `b`) MUST FAIL when combined!
+    let react_partial = json::parse_json(&format!(r#"{{
+        "schema": "binding.evidence.v1",
+        "component": "Form",
+        "target": "react",
+        "complete": true,
+        "provenance": {{ "inputs": [{{ "path": "Form.pcm", "sha256": "sha256:{pcm_sha}" }}] }},
+        "mounted_instances": [{{ "instance": "Form", "component": "Form" }}],
+        "edges": [{{ "instance": "Form", "kind": "signal", "from": "Form.a", "to": "app.doA" }}]
+    }}"#)).unwrap();
+    let dom_partial = json::parse_json(&format!(r#"{{
+        "schema": "binding.evidence.v1",
+        "component": "Form",
+        "target": "dom",
+        "complete": true,
+        "provenance": {{ "inputs": [{{ "path": "Form.pcm", "sha256": "sha256:{pcm_sha}" }}] }},
+        "mounted_instances": [{{ "instance": "Form", "component": "Form" }}],
+        "edges": [{{ "instance": "Form", "kind": "signal", "from": "Form.b", "to": "app.doB" }}]
+    }}"#)).unwrap();
+    let rep_split = checker::check_rail(&rail, &checker::CheckContext {
+        ui_manifests: vec![ui.clone()],
+        machine_manifests: vec![mach.clone()],
+        binding_evidences: vec![react_partial, dom_partial],
+        provenance_base_dir: Some(dir.clone()),
+        require_binding_evidence: true,
+        ..Default::default()
+    });
+    assert_eq!(rep_split.outcome, checker::CheckOutcome::Fail, "{:?}", rep_split.diagnostics);
+    assert_eq!(
+        rep_split.diagnostics.iter().filter(|d| d.code == "RAIL-DEAD-CONTROL").count(),
+        2,
+        "each partial target document must independently report its missing required signal: {:?}",
+        rep_split.diagnostics
+    );
+
+    // 2. Endpoint component mismatch (`Ghost.b` on instance `Form`) MUST FAIL (not credit `Form.b`)!
+    let mismatched_ep = json::parse_json(&format!(r#"{{
+        "schema": "binding.evidence.v1",
+        "component": "Form",
+        "target": "dom",
+        "complete": true,
+        "provenance": {{ "inputs": [{{ "path": "Form.pcm", "sha256": "sha256:{pcm_sha}" }}] }},
+        "mounted_instances": [{{ "instance": "Form", "component": "Form" }}],
+        "edges": [
+            {{ "instance": "Form", "kind": "signal", "from": "Form.a", "to": "app.doA" }},
+            {{ "instance": "Form", "kind": "signal", "from": "Ghost.b", "to": "app.doB" }}
+        ]
+    }}"#)).unwrap();
+    let rep_ep = checker::check_rail(&rail, &checker::CheckContext {
+        ui_manifests: vec![ui.clone()],
+        machine_manifests: vec![mach.clone()],
+        binding_evidences: vec![mismatched_ep],
+        provenance_base_dir: Some(dir.clone()),
+        require_binding_evidence: true,
+        ..Default::default()
+    });
+    assert_eq!(rep_ep.outcome, checker::CheckOutcome::Fail, "{:?}", rep_ep.diagnostics);
+    assert!(rep_ep.diagnostics.iter().any(|d| d.code == "RAIL-MOUNT-UI"), "{:?}", rep_ep.diagnostics);
+    assert!(rep_ep.diagnostics.iter().any(|d| d.code == "RAIL-DEAD-CONTROL"), "{:?}", rep_ep.diagnostics);
+
+    // 3. Unknown root component hiding behind valid `mounted_instances` MUST FAIL RAIL-MOUNT-UI!
+    let ghost_root = json::parse_json(&format!(r#"{{
+        "schema": "binding.evidence.v1",
+        "component": "GhostRoot",
+        "complete": true,
+        "provenance": {{ "inputs": [{{ "path": "Form.pcm", "sha256": "sha256:{pcm_sha}" }}] }},
+        "mounted_instances": [{{ "instance": "Form", "component": "Form" }}],
+        "edges": [
+            {{ "instance": "Form", "kind": "signal", "from": "Form.a", "to": "app.doA" }},
+            {{ "instance": "Form", "kind": "signal", "from": "Form.b", "to": "app.doB" }}
+        ]
+    }}"#)).unwrap();
+    let rep_gr = checker::check_rail(&rail, &checker::CheckContext {
+        ui_manifests: vec![ui.clone()],
+        machine_manifests: vec![mach.clone()],
+        binding_evidences: vec![ghost_root],
+        provenance_base_dir: Some(dir.clone()),
+        require_binding_evidence: true,
+        ..Default::default()
+    });
+    assert_eq!(rep_gr.outcome, checker::CheckOutcome::Fail, "{:?}", rep_gr.diagnostics);
+    assert!(rep_gr.diagnostics.iter().any(|d| d.code == "RAIL-MOUNT-UI"), "{:?}", rep_gr.diagnostics);
+
+    // 4. Malformed `mounted_instances: [{}]` MUST produce RAIL-BINDING-INCOMPLETE!
+    let malformed_inst = json::parse_json(&format!(r#"{{
+        "schema": "binding.evidence.v1",
+        "component": "Form",
+        "complete": true,
+        "provenance": {{ "inputs": [{{ "path": "Form.pcm", "sha256": "sha256:{pcm_sha}" }}] }},
+        "mounted_instances": [{{}}],
+        "edges": []
+    }}"#)).unwrap();
+    let rep_mi = checker::check_rail(&rail, &checker::CheckContext {
+        ui_manifests: vec![ui.clone()],
+        machine_manifests: vec![mach.clone()],
+        binding_evidences: vec![malformed_inst],
+        provenance_base_dir: Some(dir.clone()),
+        require_binding_evidence: true,
+        ..Default::default()
+    });
+    assert!(rep_mi.diagnostics.iter().any(|d| d.code == "RAIL-BINDING-INCOMPLETE"), "{:?}", rep_mi.diagnostics);
+
+    // 5. Policy-only rail with `--require-binding-evidence` and ZERO evidence docs -> INCOMPLETE!
+    let rep_zero = checker::check_rail(&rail, &checker::CheckContext {
+        ui_manifests: vec![ui.clone()],
+        machine_manifests: vec![mach.clone()],
+        binding_evidences: vec![],
+        require_binding_evidence: true,
+        ..Default::default()
+    });
+    assert_eq!(rep_zero.outcome, checker::CheckOutcome::Incomplete, "{:?}", rep_zero.diagnostics);
+
+    // 6. Closed-mode evidence without `--ui` or `--machine` -> INCOMPLETE!
+    let valid_ev = json::parse_json(&format!(r#"{{
+        "schema": "binding.evidence.v1",
+        "component": "Form",
+        "complete": true,
+        "provenance": {{ "inputs": [{{ "path": "Form.pcm", "sha256": "sha256:{pcm_sha}" }}] }},
+        "mounted_instances": [{{ "instance": "Form", "component": "Form" }}],
+        "edges": [
+            {{ "instance": "Form", "kind": "signal", "from": "Form.a", "to": "app.doA" }},
+            {{ "instance": "Form", "kind": "signal", "from": "Form.b", "to": "app.doB" }}
+        ]
+    }}"#)).unwrap();
+    let rep_no_ui = checker::check_rail(&rail, &checker::CheckContext {
+        ui_manifests: vec![],
+        machine_manifests: vec![mach.clone()],
+        binding_evidences: vec![valid_ev.clone()],
+        provenance_base_dir: Some(dir.clone()),
+        require_binding_evidence: true,
+        ..Default::default()
+    });
+    assert_eq!(rep_no_ui.outcome, checker::CheckOutcome::Incomplete, "{:?}", rep_no_ui.diagnostics);
+    let rep_no_mach = checker::check_rail(&rail, &checker::CheckContext {
+        ui_manifests: vec![ui.clone()],
+        machine_manifests: vec![],
+        binding_evidences: vec![valid_ev.clone()],
+        provenance_base_dir: Some(dir.clone()),
+        require_binding_evidence: true,
+        ..Default::default()
+    });
+    assert_eq!(rep_no_mach.outcome, checker::CheckOutcome::Incomplete, "{:?}", rep_no_mach.diagnostics);
+
+    // 7. P0.1: Split React + DOM partial evidence MUST STILL FAIL even with an inline `.rail` mount!
+    let rail_inline = parser::parse_rail(
+        r#"rail p (version: v1, host: "h/v1", mode: closed) { mount Form to app.flow {} }"#,
+    ).unwrap();
+    let react_p = json::parse_json(&format!(r#"{{
+        "schema": "binding.evidence.v1",
+        "component": "Form",
+        "target": "react",
+        "complete": true,
+        "provenance": {{ "inputs": [{{ "path": "Form.pcm", "sha256": "sha256:{pcm_sha}" }}] }},
+        "mounted_instances": [{{ "instance": "Form", "component": "Form" }}],
+        "edges": [{{ "instance": "Form", "kind": "signal", "from": "Form.a", "to": "app.doA" }}]
+    }}"#)).unwrap();
+    let dom_p = json::parse_json(&format!(r#"{{
+        "schema": "binding.evidence.v1",
+        "component": "Form",
+        "target": "dom",
+        "complete": true,
+        "provenance": {{ "inputs": [{{ "path": "Form.pcm", "sha256": "sha256:{pcm_sha}" }}] }},
+        "mounted_instances": [{{ "instance": "Form", "component": "Form" }}],
+        "edges": [{{ "instance": "Form", "kind": "signal", "from": "Form.b", "to": "app.doB" }}]
+    }}"#)).unwrap();
+    let rep_inline_split = checker::check_rail(&rail_inline, &checker::CheckContext {
+        ui_manifests: vec![ui.clone()],
+        machine_manifests: vec![mach.clone()],
+        binding_evidences: vec![react_p, dom_p],
+        provenance_base_dir: Some(dir.clone()),
+        require_binding_evidence: true,
+        ..Default::default()
+    });
+    assert_eq!(rep_inline_split.outcome, checker::CheckOutcome::Fail, "{:?}", rep_inline_split.diagnostics);
+    assert!(rep_inline_split.diagnostics.iter().any(|d| d.code == "RAIL-DEAD-CONTROL"), "{:?}", rep_inline_split.diagnostics);
+
+    // 8. P0.2: Conflicting root identity (`component: "GhostRoot"` + `mounted_instances: [{ instance: "GhostRoot", component: "Form" }]`) MUST FAIL!
+    let conflicting_root = json::parse_json(&format!(r#"{{
+        "schema": "binding.evidence.v1",
+        "component": "GhostRoot",
+        "complete": true,
+        "provenance": {{ "inputs": [{{ "path": "Form.pcm", "sha256": "sha256:{pcm_sha}" }}] }},
+        "mounted_instances": [{{ "instance": "GhostRoot", "component": "Form" }}],
+        "edges": [
+            {{ "instance": "GhostRoot", "kind": "signal", "from": "Form.a", "to": "app.doA" }},
+            {{ "instance": "GhostRoot", "kind": "signal", "from": "Form.b", "to": "app.doB" }}
+        ]
+    }}"#)).unwrap();
+    let rep_conflict = checker::check_rail(&rail, &checker::CheckContext {
+        ui_manifests: vec![ui.clone()],
+        machine_manifests: vec![mach.clone()],
+        binding_evidences: vec![conflicting_root],
+        provenance_base_dir: Some(dir.clone()),
+        require_binding_evidence: true,
+        ..Default::default()
+    });
+    assert_eq!(rep_conflict.outcome, checker::CheckOutcome::Fail, "{:?}", rep_conflict.diagnostics);
+    assert!(rep_conflict.diagnostics.iter().any(|d| d.code == "RAIL-MOUNT-UI"), "{:?}", rep_conflict.diagnostics);
+
+    // 9. P0.3: Empty usable UI components or empty usable machine contexts MUST return INCOMPLETE!
+    let empty_ui = json::parse_json(r#"{ "schema": "ui.manifest.v1", "components": {} }"#).unwrap();
+    let empty_mach = json::parse_json(r#"{ "schema": "machine.manifest.v1" }"#).unwrap();
+    let rep_empty_ui = checker::check_rail(&rail, &checker::CheckContext {
+        ui_manifests: vec![empty_ui],
+        machine_manifests: vec![mach],
+        binding_evidences: vec![valid_ev.clone()],
+        provenance_base_dir: Some(dir.clone()),
+        require_binding_evidence: true,
+        ..Default::default()
+    });
+    assert_eq!(rep_empty_ui.outcome, checker::CheckOutcome::Incomplete, "{:?}", rep_empty_ui.diagnostics);
+    let rep_empty_mach = checker::check_rail(&rail, &checker::CheckContext {
+        ui_manifests: vec![ui],
+        machine_manifests: vec![empty_mach],
+        binding_evidences: vec![valid_ev],
+        provenance_base_dir: Some(dir.clone()),
+        require_binding_evidence: true,
+        ..Default::default()
+    });
+    assert_eq!(rep_empty_mach.outcome, checker::CheckOutcome::Incomplete, "{:?}", rep_empty_mach.diagnostics);
 
     let _ = std::fs::remove_dir_all(&dir);
 }
