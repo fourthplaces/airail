@@ -424,10 +424,11 @@ fn emit_mount_json(m: &MountBlock) -> String {
         }
     }
 
+    let machines_json: Vec<String> = m.machines.iter().map(|mp| escape_json(mp)).collect();
     format!(
-        "{{ \"component\": {}, \"machine\": {}, \"at\": {}, \"bindings\": [{}], \"signals\": [{}], \"each\": [{}], \"submounts\": [{}] }}",
+        "{{ \"component\": {}, \"machines\": [{}], \"at\": {}, \"bindings\": [{}], \"signals\": [{}], \"each\": [{}], \"submounts\": [{}] }}",
         escape_json(&m.component),
-        m.machine_path.as_deref().map(escape_json).unwrap_or_else(|| "null".into()),
+        machines_json.join(", "),
         m.at.as_deref().map(escape_json).unwrap_or_else(|| "null".into()),
         bindings.join(", "),
         signals.join(", "),

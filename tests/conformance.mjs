@@ -497,5 +497,237 @@ await test('Clean-Room Metal Demo: real Run-4 Invoice Desk compiles end-to-end w
   assert.ok(res.combined.includes('WALL PROOF CERT:'), res.combined);
 });
 
+await test('Mothership Gate 1-3 E2E: shared types.machine + multi-evidence merge + multi-file .pc + bodyless host widget + multi-context DOM/React/SwiftUI', async () => {
+  const msDir = path.join(tmpDir, 'mothership_e2e');
+  const pcAppDir = path.join(msDir, 'pc/app');
+  const pcKitDir = path.join(msDir, 'pc/kit');
+  const machDir = path.join(msDir, 'machines');
+  const manDir = path.join(msDir, 'manifests');
+  const outDir = path.join(msDir, 'out');
+  fs.mkdirSync(pcAppDir, { recursive: true });
+  fs.mkdirSync(pcKitDir, { recursive: true });
+  fs.mkdirSync(machDir, { recursive: true });
+  fs.mkdirSync(manDir, { recursive: true });
+  fs.mkdirSync(outDir, { recursive: true });
+
+  // 1. Shared types.machine + 2 separate contexts (chat & composer), NO workspace.machine
+  fs.writeFileSync(path.join(machDir, 'types.machine'), `types shared {
+  enum MsgKind { user, assistant }
+  struct MsgRow { id: string, kind: MsgKind, body: string }
+}
+`);
+  fs.writeFileSync(path.join(machDir, 'chat.machine'), `context chat (layer: domain) {
+  struct ChatUi { title: string, showPreview: bool, previewMd: string, messages: MsgRow[] }
+  in linkOpened(href: string)
+  in messageCopied(id: string)
+  machine flow {
+    data { title: string = "Room", showPreview: bool = true, previewMd: string = "# Hi", messages: MsgRow[] = [] }
+    states initial ready {
+      ready {
+        on linkOpened
+        on messageCopied
+      }
+    }
+  }
+  pub view ui: ChatUi reads flow
+}
+`);
+  fs.writeFileSync(path.join(machDir, 'composer.machine'), `context composer (layer: domain) {
+  struct DraftUi { text: string }
+  in draftUpdated(value: string)
+  in messageSent
+  machine flow {
+    data { text: string = "" }
+    states initial idle {
+      idle {
+        on draftUpdated
+        on messageSent
+      }
+    }
+  }
+  pub view draft: DraftUi reads flow
+}
+`);
+
+  // Verify workspace-less `machine check` + batch `machine inspect --json --out` with shared types.machine!
+  const chkMach = run(BINS.machine, [
+    'check',
+    path.join(machDir, 'types.machine'),
+    path.join(machDir, 'chat.machine'),
+    path.join(machDir, 'composer.machine'),
+  ]);
+  assert.equal(chkMach.code, 0, chkMach.combined);
+
+  const inspMach = run(BINS.machine, [
+    'inspect', '--json', '--out', manDir,
+    path.join(machDir, 'types.machine'),
+    path.join(machDir, 'chat.machine'),
+    path.join(machDir, 'composer.machine'),
+  ]);
+  assert.equal(inspMach.code, 0, inspMach.combined);
+  const chatManifest = JSON.parse(fs.readFileSync(path.join(manDir, 'chat.manifest.v1.json'), 'utf8'));
+  assert.ok(chatManifest.types.MsgKind?.variants?.includes('assistant'), 'shared enum must resolve into manifest');
+  assert.equal(chatManifest.views.ui.fields.messages, 'MsgRow[]');
+
+  // 2. Multi-file .pc graph: pc/kit/markdown.pc (bodyless host widget) + pc/kit/row.pc + pc/app/chat.pc
+  fs.writeFileSync(path.join(pcKitDir, 'markdown.pc'), `public component MarkdownStream {
+  prop markdown: string = ""
+  signal linkClicked(href: string)
+}
+`);
+  fs.writeFileSync(path.join(pcKitDir, 'row.pc'), `public component MessageRow {
+  prop body: string = ""
+  signal copied
+  render div rowRoot {
+    span { text body }
+    button copyBtn (type: "button") {
+      on press -> copied
+      text "Copy"
+    }
+  }
+}
+`);
+  fs.writeFileSync(path.join(pcAppDir, 'chat.pc'), `import "../kit/markdown.pc" as md
+import "../kit/row.pc" as rows
+
+public component ChatColumn {
+  prop title: string = ""
+  prop draftText: string = ""
+  signal draftChanged(value: string)
+  signal sent
+  render div root {
+    h2 { text title }
+    slot messages { text "No messages" }
+    slot previewSlot { text "" }
+    input draftIn (type: "text", value: draftText) {
+      on input -> draftChanged
+    }
+    button sendBtn (type: "button") {
+      on press -> sent
+      text "Send"
+    }
+  }
+}
+`);
+
+  const uiManRes = run(BINS.dotwork, ['ui-manifest', path.join(pcAppDir, 'chat.pc')]);
+  assert.equal(uiManRes.code, 0, uiManRes.combined);
+  const uiManPath = path.join(manDir, 'ui.manifest.v1.json');
+  fs.writeFileSync(uiManPath, uiManRes.stdout);
+  const uiMan = JSON.parse(uiManRes.stdout);
+  assert.ok(uiMan.components.ChatColumn, 'entry ChatColumn must be exported');
+  assert.ok(uiMan.components.MessageRow, 'imported MessageRow must be exported via PcGraph');
+  assert.ok(uiMan.components.MarkdownStream, 'imported bodyless MarkdownStream host widget must be exported');
+  assert.equal(uiMan.components.MarkdownStream.ports.linkClicked.kind, 'signal');
+
+  // 3. Repeatable polyglot --evidence (Rust + TS) + multi-context mount + expanded mothership caps
+  const rustEv = path.join(manDir, 'rust.ev.json');
+  const tsEv = path.join(manDir, 'ts.ev.json');
+  fs.writeFileSync(rustEv, JSON.stringify({
+    schema: 'workspace.evidence.v1',
+    ecosystem: 'cargo',
+    packages: [{ name: 'ms_kernel', path: 'crates/ms-kernel', prod_deps: [], dev_deps: [], external_deps: [] }],
+  }));
+  fs.writeFileSync(tsEv, JSON.stringify({
+    schema: 'workspace.evidence.v1',
+    ecosystem: 'typescript',
+    packages: [{ name: 'ms_desktop', path: 'apps/desktop', prod_deps: ['ms_kernel'], dev_deps: [], external_deps: [] }],
+  }));
+
+  const railPath = path.join(msDir, 'chat_app.rail');
+  fs.writeFileSync(railPath, `rail chat_app (version: v1, host: "mothership/v1", mode: closed) {
+  layers [domain, app]
+  cap {
+    fs_workspace ws (scope: folder(root))
+    shell_watch watch (cost: 0)
+    surface tab (kind: live)
+    agent_turn spec (role: reviewer)
+  }
+  organ ms_kernel (layer: domain, allow: [])
+  organ ms_desktop (layer: app, allow: [ms_kernel])
+
+  mount ChatColumn to chat.flow, composer.flow {
+    title <- chat.ui.title
+    draftText <- composer.draft.text
+    on draftChanged -> composer.draftUpdated
+    on sent -> composer.messageSent
+    each messages <- chat.ui.messages (key: id) as MessageRow {
+      body <- row.body
+      on copied -> chat.messageCopied(row.id)
+    }
+    when chat.ui.showPreview mount MarkdownStream at previewSlot {
+      markdown <- chat.ui.previewMd
+      on linkClicked -> chat.linkOpened
+    }
+  }
+}
+`);
+
+  const railChk = run(BINS.rail, [
+    'check', railPath,
+    '--host-schema', BINS.mothershipSchema,
+    '--ui', uiManPath,
+    '--machine', path.join(manDir, 'chat.manifest.v1.json'),
+    '--machine', path.join(manDir, 'composer.manifest.v1.json'),
+    '--evidence', rustEv,
+    '--evidence', tsEv,
+  ]);
+  assert.equal(railChk.code, 0, railChk.combined);
+  assert.ok(railChk.combined.includes('rail check: PASS'), railChk.combined);
+
+  const railBuild = run(BINS.rail, [
+    'build', railPath,
+    '--host-schema', BINS.mothershipSchema,
+    '--ui', uiManPath,
+    '--machine', path.join(manDir, 'chat.manifest.v1.json'),
+    '--machine', path.join(manDir, 'composer.manifest.v1.json'),
+    '--evidence', rustEv,
+    '--evidence', tsEv,
+    '--out', outDir,
+  ]);
+  assert.equal(railBuild.code, 0, railBuild.combined);
+
+  // 4. Emit DOM + React (--target react) + SwiftUI from ONE topology.v1.json + multi-file .pc graph!
+  const mountsRes = run(BINS.dotwork, [
+    'rail-mounts', path.join(outDir, 'topology.v1.json'),
+    '--pc', path.join(pcAppDir, 'chat.pc'),
+    '--target', 'all',
+    '--out', outDir,
+  ]);
+  assert.equal(mountsRes.code, 0, mountsRes.combined);
+
+  // Verify multi-file DOM outputs (app/chat.pc.dom.mjs + kit/markdown.pc.dom.mjs + kit/row.pc.dom.mjs)
+  assert.ok(fs.existsSync(path.join(outDir, 'app/chat.pc.dom.mjs')), 'missing app/chat.pc.dom.mjs');
+  assert.ok(fs.existsSync(path.join(outDir, 'kit/markdown.pc.dom.mjs')), 'missing kit/markdown.pc.dom.mjs');
+  assert.ok(fs.existsSync(path.join(outDir, 'kit/row.pc.dom.mjs')), 'missing kit/row.pc.dom.mjs');
+
+  const metalSrc = fs.readFileSync(path.join(outDir, 'chat_app.metal.mjs'), 'utf8');
+  assert.ok(metalSrc.includes('import { createChatColumn } from "./app/chat.pc.dom.mjs"'), metalSrc);
+  assert.ok(metalSrc.includes('import { createMarkdownStream } from "./kit/markdown.pc.dom.mjs"'), metalSrc);
+  assert.ok(metalSrc.includes('import { createMessageRow } from "./kit/row.pc.dom.mjs"'), metalSrc);
+  assert.ok(metalSrc.includes('const _ctx_chat = _resolveCtx(ctxMap, "chat.flow", null);'), metalSrc);
+  assert.ok(metalSrc.includes('const _ctx_composer = _resolveCtx(ctxMap, "composer.flow", null);'), metalSrc);
+  assert.ok(metalSrc.includes('_h.onSignal("linkClicked"'), metalSrc);
+
+  // Verify `--target react` alias emits both ChatColumnScreen AND ChatColumnMount (useSyncExternalStore)
+  const reactOnlyRes = run(BINS.dotwork, [
+    'rail-mounts', path.join(outDir, 'topology.v1.json'),
+    '--pc', path.join(pcAppDir, 'chat.pc'),
+    '--target', 'react',
+    '--out', outDir,
+  ]);
+  assert.equal(reactOnlyRes.code, 0, reactOnlyRes.combined);
+  const reactSrc = fs.readFileSync(path.join(outDir, 'chat_app.mounts.tsx'), 'utf8');
+  assert.ok(reactSrc.includes('export function ChatColumnScreen('), reactSrc);
+  assert.ok(reactSrc.includes('export function ChatColumnMount('), reactSrc);
+  assert.ok(reactSrc.includes('React.useSyncExternalStore('), reactSrc);
+
+  // Verify multi-context SwiftUI output
+  const swiftSrc = fs.readFileSync(path.join(outDir, 'chat_app.mounts.swift'), 'utf8');
+  assert.ok(swiftSrc.includes('public struct ChatColumnScreen<ChatStore: RailMachineStore, ComposerStore: RailMachineStore>: View'), swiftSrc);
+  assert.ok(swiftSrc.includes('composer.send(.messageSent)'), swiftSrc);
+  assert.ok(swiftSrc.includes('chat.send(.linkOpened(href: href))'), swiftSrc);
+});
+
 fs.rmSync(tmpDir, { recursive: true, force: true });
 console.log(`\nALL ${passed}/${passed} CROSS-TOOL CONFORMANCE & NEGATIVE-FIXTURE TESTS PASSED!`);

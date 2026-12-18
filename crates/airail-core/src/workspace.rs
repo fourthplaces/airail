@@ -8,6 +8,39 @@ use crate::checker::Diagnostic;
 use crate::json::{escape_json, Json};
 use std::collections::{BTreeMap, BTreeSet};
 
+/// Purely merge two `workspace.evidence.v1` JSON objects (e.g., Cargo `--workspace` + TS `--evidence`)
+/// into one combined polyglot evidence object. Zero I/O.
+pub fn merge_workspace_evidence(existing: Option<Json>, incoming: Json) -> Json {
+    let Some(mut base) = existing else {
+        return incoming;
+    };
+    let incoming_pkgs = incoming
+        .get("packages")
+        .and_then(Json::as_arr)
+        .map(|s| s.to_vec())
+        .unwrap_or_default();
+    let incoming_eco = incoming
+        .get("ecosystem")
+        .and_then(Json::as_str)
+        .map(String::from);
+
+    if let Json::Obj(ref mut map) = base {
+        let base_eco = map.get("ecosystem").and_then(Json::as_str).map(String::from);
+        if base_eco != incoming_eco && incoming_eco.is_some() {
+            map.insert("ecosystem".into(), Json::Str("polyglot".into()));
+        }
+        match map.get_mut("packages") {
+            Some(Json::Arr(arr)) => arr.extend(incoming_pkgs),
+            _ => {
+                map.insert("packages".into(), Json::Arr(incoming_pkgs));
+            }
+        }
+        base
+    } else {
+        incoming
+    }
+}
+
 /// Convert authoritative `cargo metadata --no-deps --format-version 1` JSON into canonical
 /// `workspace.evidence.v1` JSON string (pure function, zero I/O).
 pub fn cargo_metadata_to_evidence_json(meta: &Json) -> Result<String, String> {

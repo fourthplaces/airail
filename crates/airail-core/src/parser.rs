@@ -434,17 +434,20 @@ impl Parser {
         } else {
             inherited_at
         };
-        let machine_path = if self.is_ident("to") {
+        let mut machines = Vec::new();
+        if self.is_ident("to") {
             self.bump();
-            Some(self.parse_path_string()?)
+            machines.push(self.parse_path_string()?);
+            while matches!(self.peek().kind, TokKind::Comma) {
+                self.bump();
+                machines.push(self.parse_path_string()?);
+            }
         } else if require_source {
             return Err(format!(
                 "{}:{}: top-level `mount {component}` requires `to <source>`",
                 span.line, span.col
             ));
-        } else {
-            None
-        };
+        }
 
         let mut items = Vec::new();
         if matches!(self.peek().kind, TokKind::LBrace) {
@@ -597,7 +600,7 @@ impl Parser {
             self.expect_tok(TokKind::RBrace)?;
         }
 
-        Ok(MountBlock { component, at, machine_path, items, span })
+        Ok(MountBlock { component, at, machines, items, span })
     }
 
     fn parse_item_block(&mut self) -> Result<ItemBlock, String> {
@@ -659,7 +662,14 @@ impl Parser {
     }
 
     fn parse_fact_call(&mut self) -> Result<FactCall, String> {
-        let (fact, span) = self.expect_ident()?;
+        let span = self.peek().span;
+        let fact = self.parse_path_string()?;
+        if fact.matches('.').count() > 1 {
+            return Err(format!(
+                "{}:{}: expected `<fact>` or `<context>.<fact>`, got '{fact}'",
+                span.line, span.col
+            ));
+        }
         let mut args = Vec::new();
         if matches!(self.peek().kind, TokKind::LParen) {
             self.bump();

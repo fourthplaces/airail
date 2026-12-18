@@ -131,7 +131,11 @@ fn parse_check_args(args: &[String], cmd_name: &str) -> ParsedCheckArgs {
                     eprintln!("rail {cmd_name}: --workspace requires a Cargo workspace directory");
                     process::exit(2);
                 });
-                ctx.workspace_evidence = Some(collect_cargo_evidence(Path::new(p)));
+                let ev = collect_cargo_evidence(Path::new(p));
+                ctx.workspace_evidence = Some(workspace::merge_workspace_evidence(
+                    ctx.workspace_evidence.take(),
+                    ev,
+                ));
                 i += 2;
             }
             "--evidence" => {
@@ -147,7 +151,10 @@ fn parse_check_args(args: &[String], cmd_name: &str) -> ParsedCheckArgs {
                     eprintln!("rail {cmd_name}: invalid JSON in '{p}': {e}");
                     process::exit(1);
                 });
-                ctx.workspace_evidence = Some(j);
+                ctx.workspace_evidence = Some(workspace::merge_workspace_evidence(
+                    ctx.workspace_evidence.take(),
+                    j,
+                ));
                 i += 2;
             }
             "--ui" => {

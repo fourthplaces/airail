@@ -7,7 +7,11 @@
     "http": { "requires_allowlist": true },
     "payout": { "irreversible": true },
     "blob": { "max_mb": 250 },
-    "query_readonly": { "max_rows": 10000 }
+    "query_readonly": { "max_rows": 10000 },
+    "fs_workspace": { "requires_scope": true, "folder_scoped": true },
+    "shell_watch": { "requires_budget": false, "max_cost_usd": 0 },
+    "surface": { "tab_scoped": true },
+    "agent_turn": { "requires_budget": true, "tools_default": "none" }
   },
   "default_limits": {
     "max_step_ms": 50,

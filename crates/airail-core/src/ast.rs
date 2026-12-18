@@ -325,7 +325,9 @@ pub struct RouteRule {
 pub struct MountBlock {
     pub component: String,
     pub at: Option<String>,
-    pub machine_path: Option<String>,
+    /// One or more target machine contexts (`to app.flow` or `to chat.flow, composer.flow`).
+    /// Empty when inherited from the enclosing mount.
+    pub machines: Vec<String>,
     pub items: Vec<MountItem>,
     pub span: Span,
 }

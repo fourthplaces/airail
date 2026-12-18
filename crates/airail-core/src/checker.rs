@@ -730,18 +730,98 @@ fn payload_types_compatible(actual: &str, expected: &str) -> bool {
     normalize_payload_type(actual) == normalize_payload_type(expected)
 }
 
+#[derive(Debug, Clone)]
+struct MountedCtx<'a> {
+    ctx_name: String,
+    ctx_json: Option<&'a Json>,
+    machine_states: Vec<String>,
+    valid_in_facts: BTreeSet<String>,
+    in_fact_fields: BTreeMap<String, BTreeMap<String, String>>,
+}
+
+struct MountScope<'a> {
+    entries: Vec<MountedCtx<'a>>,
+}
+
+impl<'a> MountScope<'a> {
+    fn resolve_view<'b>(&'a self, path: &'b str) -> Result<(Option<&'a MountedCtx<'a>>, &'b str), String> {
+        if self.entries.is_empty() {
+            return Ok((None, path));
+        }
+        if self.entries.len() == 1 {
+            let only = &self.entries[0];
+            if let Some((head, rest)) = path.split_once('.')
+                && head == only.ctx_name
+            {
+                return Ok((Some(only), rest));
+            }
+            return Ok((Some(only), path));
+        }
+        let Some((ctx_prefix, rest)) = path.split_once('.') else {
+            return Err(format!(
+                "multi-context mount requires qualified '<context>.<view>.<field>', got '{path}'"
+            ));
+        };
+        if let Some(found) = self.entries.iter().find(|e| e.ctx_name == ctx_prefix) {
+            Ok((Some(found), rest))
+        } else {
+            let names: Vec<&str> = self.entries.iter().map(|e| e.ctx_name.as_str()).collect();
+            Err(format!(
+                "view path '{path}' references context '{ctx_prefix}' not mounted here (mounted: [{}])",
+                names.join(", ")
+            ))
+        }
+    }
+
+    fn resolve_fact<'b>(&'a self, fact: &'b str) -> Result<(Option<&'a MountedCtx<'a>>, &'b str), String> {
+        if self.entries.is_empty() {
+            return Ok((None, fact));
+        }
+        if self.entries.len() == 1 {
+            let only = &self.entries[0];
+            if let Some((head, rest)) = fact.split_once('.') {
+                if head == only.ctx_name {
+                    return Ok((Some(only), rest));
+                }
+                return Err(format!(
+                    "signal target '{fact}' references context '{head}' not mounted here (mounted: ['{}'])",
+                    only.ctx_name
+                ));
+            }
+            return Ok((Some(only), fact));
+        }
+        let Some((ctx_prefix, fact_name)) = fact.split_once('.') else {
+            let names: Vec<&str> = self.entries.iter().map(|e| e.ctx_name.as_str()).collect();
+            return Err(format!(
+                "multi-context mount requires qualified '<context>.<fact>', got '{fact}' (mounted: [{}])",
+                names.join(", ")
+            ));
+        };
+        if let Some(found) = self.entries.iter().find(|e| e.ctx_name == ctx_prefix) {
+            Ok((Some(found), fact_name))
+        } else {
+            let names: Vec<&str> = self.entries.iter().map(|e| e.ctx_name.as_str()).collect();
+            Err(format!(
+                "signal target '{fact}' references context '{ctx_prefix}' not mounted here (mounted: [{}])",
+                names.join(", ")
+            ))
+        }
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn check_signal_payload(
     target_comp: &str,
     signal_name: &str,
     ui_params: &BTreeMap<String, String>,
     call: &FactCall,
-    m_ctx: Option<&Json>,
+    scope: &MountScope<'_>,
+    fact_ctx: &MountedCtx<'_>,
+    fact_name: &str,
     elem_struct_fields: Option<&BTreeMap<String, Json>>,
-    in_fact_fields: &BTreeMap<String, BTreeMap<String, String>>,
     diags: &mut Vec<Diagnostic>,
 ) {
-    let Some(expected_fields) = in_fact_fields.get(&call.fact) else {
+    let Some(expected_fields) = fact_ctx.in_fact_fields.get(fact_name) else {
         return;
     };
     let mut provided: BTreeMap<String, Option<String>> = BTreeMap::new();
@@ -756,8 +836,10 @@ fn check_signal_payload(
                 .and_then(|ef| ef.get(f))
                 .and_then(Json::as_str)
                 .map(String::from)
+        } else if let Ok((Some(vc), local_path)) = scope.resolve_view(arg) {
+            lookup_view_field_type(vc.ctx_json, local_path).map(String::from)
         } else {
-            lookup_view_field_type(m_ctx, arg).map(String::from)
+            None
         };
         provided.insert(field_name, resolved_ty);
     }
@@ -865,7 +947,7 @@ fn check_mounts(rail: &RailFile, ctx: &CheckContext, diags: &mut Vec<Diagnostic>
         check_mount_block(
             rail,
             mb,
-            None,
+            &[],
             &ui_components,
             &machine_ctxs,
             &mut active_stack,
@@ -877,7 +959,7 @@ fn check_mounts(rail: &RailFile, ctx: &CheckContext, diags: &mut Vec<Diagnostic>
 fn check_mount_block(
     rail: &RailFile,
     mb: &MountBlock,
-    inherited_machine: Option<&str>,
+    inherited_machines: &[String],
     ui_components: &BTreeMap<String, &Json>,
     machine_ctxs: &BTreeMap<String, &Json>,
     active_stack: &mut Vec<String>,
@@ -910,41 +992,14 @@ fn check_mount_block(
         ));
     }
 
-    let eff_machine = mb.machine_path.as_deref().or(inherited_machine);
-    let (ctx_name, m_ctx, machine_obj) = if let Some(mp) = eff_machine {
-        let mut parts = mp.split('.');
-        let cn = parts.next().unwrap_or("");
-        let mn = parts.next();
-        let mc = machine_ctxs.get(cn).copied();
-        if !machine_ctxs.is_empty() && mc.is_none() {
-            diags.push(Diagnostic::err_id(
-                "RAIL-MOUNT-MACHINE",
-                mb.span.line,
-                &mb.component,
-                Some(cn.to_string()),
-                format!("mount:{}:missing_ctx:{cn}", mb.component),
-                format!("mounted machine context '{cn}' not found in machine.manifest.v1"),
-            ));
-        }
-        let mo = mc.and_then(|c| {
-            let machines = c.get("machines")?.as_obj()?;
-            match mn {
-                Some(name) => machines.get(name),
-                None => machines.values().next(),
-            }
-        });
-        if mc.is_some() && mo.is_none() {
-            diags.push(Diagnostic::err_id(
-                "RAIL-MOUNT-MACHINE",
-                mb.span.line,
-                &mb.component,
-                Some(mp.to_string()),
-                format!("mount:{}:missing_machine:{mp}", mb.component),
-                format!("machine '{mp}' not found in context '{cn}'"),
-            ));
-        }
-        (cn.to_string(), mc, mo)
+    let eff_machines: &[String] = if mb.machines.is_empty() {
+        inherited_machines
     } else {
+        &mb.machines
+    };
+
+    let mut scope_entries: Vec<MountedCtx<'_>> = Vec::new();
+    if eff_machines.is_empty() {
         diags.push(Diagnostic::err_id(
             "RAIL-MOUNT-MACHINE",
             mb.span.line,
@@ -953,46 +1008,84 @@ fn check_mount_block(
             format!("mount:{}:missing_machine", mb.component),
             format!("mount '{}' has no `to <source>` and no enclosing source context", mb.component),
         ));
-        (String::new(), None, None)
-    };
-
-    let valid_in_facts: BTreeSet<String> = m_ctx
-        .and_then(|c| c.get("in_facts"))
-        .and_then(Json::as_arr)
-        .map(|arr| {
-            arr.iter()
-                .filter_map(|f| f.get("name").and_then(Json::as_str).map(String::from))
-                .collect()
-        })
-        .unwrap_or_default();
-
-    let in_fact_fields: BTreeMap<String, BTreeMap<String, String>> = m_ctx
-        .and_then(|c| c.get("in_facts"))
-        .and_then(Json::as_arr)
-        .map(|arr| {
-            let mut map = BTreeMap::new();
-            for f in arr {
-                if let Some(name) = f.get("name").and_then(Json::as_str) {
-                    let mut fields = BTreeMap::new();
-                    if let Some(fm) = f.get("fields").and_then(Json::as_obj) {
-                        for (k, v) in fm {
-                            if let Some(ty) = v.as_str() {
-                                fields.insert(k.clone(), ty.to_string());
+    } else {
+        for mp in eff_machines {
+            let mut parts = mp.split('.');
+            let cn = parts.next().unwrap_or("");
+            let mn = parts.next();
+            let mc = machine_ctxs.get(cn).copied();
+            if !machine_ctxs.is_empty() && mc.is_none() {
+                diags.push(Diagnostic::err_id(
+                    "RAIL-MOUNT-MACHINE",
+                    mb.span.line,
+                    &mb.component,
+                    Some(cn.to_string()),
+                    format!("mount:{}:missing_ctx:{cn}", mb.component),
+                    format!("mounted machine context '{cn}' not found in machine.manifest.v1"),
+                ));
+            }
+            let mo = mc.and_then(|c| {
+                let machines = c.get("machines")?.as_obj()?;
+                match mn {
+                    Some(name) => machines.get(name),
+                    None => machines.values().next(),
+                }
+            });
+            if mc.is_some() && mo.is_none() {
+                diags.push(Diagnostic::err_id(
+                    "RAIL-MOUNT-MACHINE",
+                    mb.span.line,
+                    &mb.component,
+                    Some(mp.to_string()),
+                    format!("mount:{}:missing_machine:{mp}", mb.component),
+                    format!("machine '{mp}' not found in context '{cn}'"),
+                ));
+            }
+            let valid_in_facts: BTreeSet<String> = mc
+                .and_then(|c| c.get("in_facts"))
+                .and_then(Json::as_arr)
+                .map(|arr| {
+                    arr.iter()
+                        .filter_map(|f| f.get("name").and_then(Json::as_str).map(String::from))
+                        .collect()
+                })
+                .unwrap_or_default();
+            let in_fact_fields: BTreeMap<String, BTreeMap<String, String>> = mc
+                .and_then(|c| c.get("in_facts"))
+                .and_then(Json::as_arr)
+                .map(|arr| {
+                    let mut map = BTreeMap::new();
+                    for f in arr {
+                        if let Some(name) = f.get("name").and_then(Json::as_str) {
+                            let mut fields = BTreeMap::new();
+                            if let Some(fm) = f.get("fields").and_then(Json::as_obj) {
+                                for (k, v) in fm {
+                                    if let Some(ty) = v.as_str() {
+                                        fields.insert(k.clone(), ty.to_string());
+                                    }
+                                }
                             }
+                            map.insert(name.to_string(), fields);
                         }
                     }
-                    map.insert(name.to_string(), fields);
-                }
-            }
-            map
-        })
-        .unwrap_or_default();
-
-    let machine_states: Vec<String> = machine_obj
-        .and_then(|m| m.get("states"))
-        .and_then(Json::as_arr)
-        .map(|arr| arr.iter().filter_map(|s| s.as_str().map(String::from)).collect())
-        .unwrap_or_default();
+                    map
+                })
+                .unwrap_or_default();
+            let machine_states: Vec<String> = mo
+                .and_then(|m| m.get("states"))
+                .and_then(Json::as_arr)
+                .map(|arr| arr.iter().filter_map(|s| s.as_str().map(String::from)).collect())
+                .unwrap_or_default();
+            scope_entries.push(MountedCtx {
+                ctx_name: cn.to_string(),
+                ctx_json: mc,
+                machine_states,
+                valid_in_facts,
+                in_fact_fields,
+            });
+        }
+    }
+    let scope = MountScope { entries: scope_entries };
 
     active_stack.push(mb.component.clone());
     let mut wired_ports: BTreeSet<String> = BTreeSet::new();
@@ -1001,7 +1094,7 @@ fn check_mount_block(
         match item {
             MountItem::Binding { port, from, span } => {
                 wired_ports.insert(port.clone());
-                check_view_path(m_ctx, from, *span, diags);
+                let resolved_ctx = check_scoped_view_path(&scope, &mb.component, from, *span, diags);
                 if let Some(comp) = ui_comp {
                     match lookup_port(comp, port) {
                         None => diags.push(Diagnostic::err_id(
@@ -1013,14 +1106,15 @@ fn check_mount_block(
                             format!("port '{port}' not declared on target '{}'", mb.component),
                         )),
                         Some(pinfo) => {
-                            if pinfo.kind == "variant"
+                            if let Some(mc) = resolved_ctx
+                                && pinfo.kind == "variant"
                                 && !pinfo.states.is_empty()
                                 && (port == "phase" || port == "state" || port == "mode")
-                                && !machine_states.is_empty()
+                                && !mc.machine_states.is_empty()
                             {
                                 let ui_set: BTreeSet<&str> =
                                     pinfo.states.iter().map(String::as_str).collect();
-                                for st in &machine_states {
+                                for st in &mc.machine_states {
                                     let top = st.split('.').next().unwrap_or(st);
                                     if !ui_set.contains(st.as_str()) && !ui_set.contains(top) {
                                         diags.push(Diagnostic::err_id(
@@ -1057,15 +1151,44 @@ fn check_mount_block(
                         Some(params) => ui_sig_params = Some(params),
                     }
                 }
-                if m_ctx.is_some() && !valid_in_facts.contains(&call.fact) {
-                    diags.push(Diagnostic::err_id(
+                match scope.resolve_fact(&call.fact) {
+                    Err(msg) => diags.push(Diagnostic::err_id(
                         "RAIL-MOUNT-EVENT",
                         call.span.line,
                         &mb.component,
                         Some(call.fact.clone()),
                         format!("mount:{}:event:{}", mb.component, call.fact),
-                        format!("signal target '{}' is not an `in` fact on context '{ctx_name}'", call.fact),
-                    ));
+                        msg,
+                    )),
+                    Ok((Some(fc), fact_name)) => {
+                        if fc.ctx_json.is_some() && !fc.valid_in_facts.contains(fact_name) {
+                            diags.push(Diagnostic::err_id(
+                                "RAIL-MOUNT-EVENT",
+                                call.span.line,
+                                &mb.component,
+                                Some(call.fact.clone()),
+                                format!("mount:{}:event:{}", mb.component, call.fact),
+                                format!(
+                                    "signal target '{fact_name}' is not an `in` fact on context '{}'",
+                                    fc.ctx_name
+                                ),
+                            ));
+                        }
+                        if let Some(ref ui_params) = ui_sig_params {
+                            check_signal_payload(
+                                &mb.component,
+                                signal,
+                                ui_params,
+                                call,
+                                &scope,
+                                fc,
+                                fact_name,
+                                None,
+                                diags,
+                            );
+                        }
+                    }
+                    Ok((None, _)) => {}
                 }
                 for arg in &call.args {
                     if arg.starts_with("row.") || arg.starts_with("item.") {
@@ -1078,25 +1201,13 @@ fn check_mount_block(
                             format!("row/item argument '{arg}' is only valid inside an `each` block"),
                         ));
                     } else {
-                        check_view_path(m_ctx, arg, call.span, diags);
+                        let _ = check_scoped_view_path(&scope, &mb.component, arg, call.span, diags);
                     }
-                }
-                if let Some(ref ui_params) = ui_sig_params {
-                    check_signal_payload(
-                        &mb.component,
-                        signal,
-                        ui_params,
-                        call,
-                        m_ctx,
-                        None,
-                        &in_fact_fields,
-                        diags,
-                    );
                 }
             }
             MountItem::Each { port, from, key, match_field, arms, span } => {
                 wired_ports.insert(port.clone());
-                check_view_path(m_ctx, from, *span, diags);
+                let _ = check_scoped_view_path(&scope, &mb.component, from, *span, diags);
                 if let Some(comp) = ui_comp
                     && lookup_port(comp, port).is_none()
                 {
@@ -1110,10 +1221,14 @@ fn check_mount_block(
                     ));
                 }
 
-                // Resolve element struct fields if machine manifest provides list element type
-                let elem_struct_fields = lookup_view_field_type(m_ctx, from)
+                // Resolve element struct fields from the owning context's machine manifest
+                let (each_ctx_json, each_local_from) = match scope.resolve_view(from) {
+                    Ok((Some(vc), lp)) => (vc.ctx_json, lp),
+                    _ => (None, from.as_str()),
+                };
+                let elem_struct_fields = lookup_view_field_type(each_ctx_json, each_local_from)
                     .and_then(|t| t.trim().strip_suffix("[]"))
-                    .and_then(|elem_ty| lookup_struct_fields(m_ctx, elem_ty.trim()));
+                    .and_then(|elem_ty| lookup_struct_fields(each_ctx_json, elem_ty.trim()));
 
                 if let Some(ef) = elem_struct_fields
                     && !ef.is_empty()
@@ -1156,7 +1271,7 @@ fn check_mount_block(
                                 format!("match field '{mf}' not found on element struct of '{from}'"),
                             )),
                             Some(mf_ty) => {
-                                if let Some(expected_tags) = resolve_type_tags(m_ctx, mf_ty) {
+                                if let Some(expected_tags) = resolve_type_tags(each_ctx_json, mf_ty) {
                                     let expected_set: BTreeSet<&str> =
                                         expected_tags.iter().map(String::as_str).collect();
                                     for arm in arms {
@@ -1219,7 +1334,7 @@ fn check_mount_block(
                                 format!("port '{}' not declared on target '{}'", b.port, arm.target),
                             ));
                         }
-                        check_item_path(m_ctx, elem_struct_fields, &b.from, b.span, diags);
+                        check_item_path(&scope, &arm.target, elem_struct_fields, &b.from, b.span, diags);
                     }
                     for s in &arm.body.signals {
                         arm_wired.insert(s.signal.clone());
@@ -1237,30 +1352,47 @@ fn check_mount_block(
                                 Some(params) => ui_sig_params = Some(params),
                             }
                         }
-                        if m_ctx.is_some() && !valid_in_facts.contains(&s.call.fact) {
-                            diags.push(Diagnostic::err_id(
+                        match scope.resolve_fact(&s.call.fact) {
+                            Err(msg) => diags.push(Diagnostic::err_id(
                                 "RAIL-MOUNT-EVENT",
                                 s.call.span.line,
                                 &arm.target,
                                 Some(s.call.fact.clone()),
                                 format!("mount:{}:event:{}", arm.target, s.call.fact),
-                                format!("signal target '{}' is not an `in` fact on context '{ctx_name}'", s.call.fact),
-                            ));
+                                msg,
+                            )),
+                            Ok((Some(fc), fact_name)) => {
+                                if fc.ctx_json.is_some() && !fc.valid_in_facts.contains(fact_name) {
+                                    diags.push(Diagnostic::err_id(
+                                        "RAIL-MOUNT-EVENT",
+                                        s.call.span.line,
+                                        &arm.target,
+                                        Some(s.call.fact.clone()),
+                                        format!("mount:{}:event:{}", arm.target, s.call.fact),
+                                        format!(
+                                            "signal target '{fact_name}' is not an `in` fact on context '{}'",
+                                            fc.ctx_name
+                                        ),
+                                    ));
+                                }
+                                if let Some(ref ui_params) = ui_sig_params {
+                                    check_signal_payload(
+                                        &arm.target,
+                                        &s.signal,
+                                        ui_params,
+                                        &s.call,
+                                        &scope,
+                                        fc,
+                                        fact_name,
+                                        elem_struct_fields,
+                                        diags,
+                                    );
+                                }
+                            }
+                            Ok((None, _)) => {}
                         }
                         for arg in &s.call.args {
-                            check_item_path(m_ctx, elem_struct_fields, arg, s.call.span, diags);
-                        }
-                        if let Some(ref ui_params) = ui_sig_params {
-                            check_signal_payload(
-                                &arm.target,
-                                &s.signal,
-                                ui_params,
-                                &s.call,
-                                m_ctx,
-                                elem_struct_fields,
-                                &in_fact_fields,
-                                diags,
-                            );
+                            check_item_path(&scope, &arm.target, elem_struct_fields, arg, s.call.span, diags);
                         }
                     }
                     if rail.mode == RailMode::Closed
@@ -1303,7 +1435,7 @@ fn check_mount_block(
                 check_mount_block(
                     rail,
                     sub,
-                    eff_machine,
+                    eff_machines,
                     ui_components,
                     machine_ctxs,
                     active_stack,
@@ -1311,7 +1443,7 @@ fn check_mount_block(
                 );
             }
             MountItem::WhenMount { from, mount, span } => {
-                check_view_path(m_ctx, from, *span, diags);
+                let _ = check_scoped_view_path(&scope, &mb.component, from, *span, diags);
                 if let Some(at_port) = &mount.at {
                     wired_ports.insert(at_port.clone());
                     if let Some(comp) = ui_comp
@@ -1330,7 +1462,7 @@ fn check_mount_block(
                 check_mount_block(
                     rail,
                     mount,
-                    eff_machine,
+                    eff_machines,
                     ui_components,
                     machine_ctxs,
                     active_stack,
@@ -1339,7 +1471,7 @@ fn check_mount_block(
             }
             MountItem::MatchMount { from, at, cases, span } => {
                 wired_ports.insert(at.clone());
-                check_view_path(m_ctx, from, *span, diags);
+                let _ = check_scoped_view_path(&scope, &mb.component, from, *span, diags);
                 if let Some(comp) = ui_comp
                     && lookup_port(comp, at).is_none()
                 {
@@ -1365,8 +1497,9 @@ fn check_mount_block(
                         ));
                     }
                 }
-                if let Some(ty) = lookup_view_field_type(m_ctx, from)
-                    && let Some(expected_tags) = resolve_type_tags(m_ctx, ty)
+                if let Ok((Some(vc), local_from)) = scope.resolve_view(from)
+                    && let Some(ty) = lookup_view_field_type(vc.ctx_json, local_from)
+                    && let Some(expected_tags) = resolve_type_tags(vc.ctx_json, ty)
                 {
                     let expected_set: BTreeSet<&str> =
                         expected_tags.iter().map(String::as_str).collect();
@@ -1403,7 +1536,7 @@ fn check_mount_block(
                     check_mount_block(
                         rail,
                         &c.mount,
-                        eff_machine,
+                        eff_machines,
                         ui_components,
                         machine_ctxs,
                         active_stack,
@@ -1437,8 +1570,36 @@ fn check_mount_block(
     active_stack.pop();
 }
 
+fn check_scoped_view_path<'a>(
+    scope: &'a MountScope<'a>,
+    comp_name: &str,
+    path: &str,
+    span: Span,
+    diags: &mut Vec<Diagnostic>,
+) -> Option<&'a MountedCtx<'a>> {
+    match scope.resolve_view(path) {
+        Err(msg) => {
+            diags.push(Diagnostic::err_id(
+                "RAIL-MOUNT-VIEW",
+                span.line,
+                comp_name,
+                Some(path.to_string()),
+                format!("view:{path}"),
+                msg,
+            ));
+            None
+        }
+        Ok((Some(mc), local_path)) => {
+            check_view_path(mc.ctx_json, local_path, span, diags);
+            Some(mc)
+        }
+        Ok((None, _)) => None,
+    }
+}
+
 fn check_item_path(
-    m_ctx: Option<&Json>,
+    scope: &MountScope<'_>,
+    comp_name: &str,
     elem_struct_fields: Option<&BTreeMap<String, Json>>,
     path: &str,
     span: Span,
@@ -1460,7 +1621,7 @@ fn check_item_path(
             ));
         }
     } else {
-        check_view_path(m_ctx, path, span, diags);
+        let _ = check_scoped_view_path(scope, comp_name, path, span, diags);
     }
 }
 

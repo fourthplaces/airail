@@ -694,3 +694,170 @@ rail encap_demo (version: v1, host: web, mode: closed) {
         rep_sig.diagnostics
     );
 }
+
+#[test]
+fn merges_multiple_workspace_evidences_for_polyglot_repos() {
+    let rust_ev = json::parse_json(r#"{
+      "schema": "workspace.evidence.v1",
+      "ecosystem": "cargo",
+      "packages": [
+        { "name": "mothership_kernel", "path": "crates/mothership-kernel", "prod_deps": [], "dev_deps": [], "external_deps": [] }
+      ]
+    }"#).unwrap();
+    let ts_ev = json::parse_json(r#"{
+      "schema": "workspace.evidence.v1",
+      "ecosystem": "typescript",
+      "packages": [
+        { "name": "desktop_app", "path": "apps/desktop", "prod_deps": ["mothership_kernel"], "dev_deps": [], "external_deps": [] }
+      ]
+    }"#).unwrap();
+
+    let merged = workspace::merge_workspace_evidence(Some(rust_ev), ts_ev);
+    assert_eq!(merged.get("ecosystem").and_then(json::Json::as_str), Some("polyglot"));
+    assert_eq!(merged.get("packages").and_then(json::Json::as_arr).unwrap().len(), 2);
+
+    let rail_src = r#"
+rail polyglot_mothership (version: v1, host: "mothership/v1", mode: closed) {
+  layers [domain, app]
+  organ mothership_kernel (layer: domain, allow: [])
+  organ desktop_app (layer: app, allow: [mothership_kernel])
+}
+"#;
+    let rail = parser::parse_rail(rail_src).unwrap();
+    let host = json::parse_json(include_str!("../../../examples/hosts/mothership.schema.json")).unwrap();
+    let ctx = checker::CheckContext {
+        ui_manifests: vec![],
+        machine_manifests: vec![],
+        host_schema: Some(host.clone()),
+        workspace_evidence: Some(merged.clone()),
+    };
+    let report = checker::check_rail(&rail, &ctx);
+    assert_eq!(report.outcome, checker::CheckOutcome::Pass, "{:?}", report.diagnostics);
+
+    // Negative: undeclared dependency across the Rust+TS polyglot boundary must fail
+    let undeclared_src = rail_src.replace("allow: [mothership_kernel]", "allow: []");
+    let rep_fail = checker::check_rail(&parser::parse_rail(&undeclared_src).unwrap(), &ctx);
+    assert_eq!(rep_fail.outcome, checker::CheckOutcome::Fail, "{:?}", rep_fail.diagnostics);
+    assert!(
+        rep_fail.diagnostics.iter().any(|d| d.code == "RAIL-WS-EDGE-FORBIDDEN"),
+        "expected RAIL-WS-EDGE-FORBIDDEN across polyglot boundary, got {:?}",
+        rep_fail.diagnostics
+    );
+}
+
+#[test]
+fn multi_context_mount_validates_qualified_views_facts_and_payloads() {
+    let ui = json::parse_json(r#"{
+      "schema": "ui.manifest.v1",
+      "components": {
+        "ChatColumn": {
+          "ports": {
+            "title": { "kind": "prop" },
+            "draftText": { "kind": "prop" },
+            "messages": { "kind": "slot" },
+            "draftChanged": { "kind": "signal", "event": "input", "params": { "value": "string" }, "required": true },
+            "sent": { "kind": "signal", "event": "press", "params": {}, "required": true }
+          }
+        },
+        "MessageRow": {
+          "ports": {
+            "body": { "kind": "prop" },
+            "copied": { "kind": "signal", "event": "press", "params": {}, "required": true }
+          }
+        }
+      }
+    }"#).unwrap();
+    let chat_mach = json::parse_json(r#"{
+      "schema": "machine.manifest.v1",
+      "context": "chat",
+      "types": {
+        "MessageItem": { "kind": "struct", "fields": { "id": "string", "body": "string" } }
+      },
+      "in_facts": [
+        { "name": "messageCopied", "fields": { "id": "string" } }
+      ],
+      "machines": { "flow": { "states": ["ready"] } },
+      "views": {
+        "ui": { "pub": true, "type": "ChatUi", "fields": { "title": "string", "messages": "MessageItem[]" } }
+      }
+    }"#).unwrap();
+    let composer_mach = json::parse_json(r#"{
+      "schema": "machine.manifest.v1",
+      "context": "composer",
+      "types": {},
+      "in_facts": [
+        { "name": "draftUpdated", "fields": { "value": "string" } },
+        { "name": "messageSent", "fields": {} },
+        { "name": "badCount", "fields": { "value": "u64" } }
+      ],
+      "machines": { "flow": { "states": ["idle", "sending"] } },
+      "views": {
+        "draft": { "pub": true, "type": "DraftUi", "fields": { "text": "string" } }
+      }
+    }"#).unwrap();
+    let host = json::parse_json(include_str!("../../../examples/hosts/mothership.schema.json")).unwrap();
+    let ctx = checker::CheckContext {
+        ui_manifests: vec![ui],
+        machine_manifests: vec![chat_mach, composer_mach],
+        host_schema: Some(host),
+        workspace_evidence: None,
+    };
+
+    let good_src = r#"
+rail chat_screen (version: v1, host: "mothership/v1", mode: closed) {
+  cap {
+    fs_workspace workspace (scope: folder(root))
+    shell_watch watcher (cost: 0)
+    surface tab (kind: live)
+    agent_turn specialist (role: researcher)
+  }
+
+  mount ChatColumn to chat.flow, composer.flow {
+    title <- chat.ui.title
+    draftText <- composer.draft.text
+    on draftChanged -> composer.draftUpdated
+    on sent -> composer.messageSent
+    each messages <- chat.ui.messages (key: id) as MessageRow {
+      body <- row.body
+      on copied -> chat.messageCopied(row.id)
+    }
+  }
+}
+"#;
+    let rail = parser::parse_rail(good_src).expect("multi-context mount should parse");
+    let report = checker::check_rail(&rail, &ctx);
+    assert_eq!(report.outcome, checker::CheckOutcome::Pass, "{:?}", report.diagnostics);
+
+    // Canonical topology.v1.json emits `"machines": ["chat.flow", "composer.flow"]`
+    let topo_str = emit::emit_topology_json(&rail, good_src);
+    let topo = json::parse_json(&topo_str).unwrap();
+    let root_mount = &topo.get("mounts").and_then(json::Json::as_arr).unwrap()[0];
+    let machines = root_mount.get("machines").and_then(json::Json::as_arr).unwrap();
+    assert_eq!(machines.len(), 2);
+    assert_eq!(machines[0].as_str(), Some("chat.flow"));
+    assert_eq!(machines[1].as_str(), Some("composer.flow"));
+
+    // View displays comma-separated machines
+    let ascii = view::render_view(&rail);
+    assert!(ascii.contains("chat.flow, composer.flow"), "view:\n{ascii}");
+
+    // Negative 1: Unqualified view in a multi-context mount fails with RAIL-MOUNT-VIEW
+    let unqual_view = good_src.replace("title <- chat.ui.title", "title <- ui.title");
+    let rep_uv = checker::check_rail(&parser::parse_rail(&unqual_view).unwrap(), &ctx);
+    assert!(rep_uv.diagnostics.iter().any(|d| d.code == "RAIL-MOUNT-VIEW"), "{:?}", rep_uv.diagnostics);
+
+    // Negative 2: Unqualified fact in a multi-context mount fails with RAIL-MOUNT-EVENT
+    let unqual_fact = good_src.replace("on sent -> composer.messageSent", "on sent -> messageSent");
+    let rep_uf = checker::check_rail(&parser::parse_rail(&unqual_fact).unwrap(), &ctx);
+    assert!(rep_uf.diagnostics.iter().any(|d| d.code == "RAIL-MOUNT-EVENT"), "{:?}", rep_uf.diagnostics);
+
+    // Negative 3: Cross-context wrong fact fails with RAIL-MOUNT-EVENT
+    let wrong_ctx = good_src.replace("on sent -> composer.messageSent", "on sent -> chat.messageSent");
+    let rep_wc = checker::check_rail(&parser::parse_rail(&wrong_ctx).unwrap(), &ctx);
+    assert!(rep_wc.diagnostics.iter().any(|d| d.code == "RAIL-MOUNT-EVENT"), "{:?}", rep_wc.diagnostics);
+
+    // Negative 4: Payload type mismatch on qualified fact fails with RAIL-SIGNAL-PAYLOAD-MISMATCH
+    let bad_ty = good_src.replace("on draftChanged -> composer.draftUpdated", "on draftChanged -> composer.badCount");
+    let rep_bt = checker::check_rail(&parser::parse_rail(&bad_ty).unwrap(), &ctx);
+    assert!(rep_bt.diagnostics.iter().any(|d| d.code == "RAIL-SIGNAL-PAYLOAD-MISMATCH"), "{:?}", rep_bt.diagnostics);
+}

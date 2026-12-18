@@ -135,11 +135,11 @@ fn render_mount_tree(
 
     let b_cnt = m.items.iter().filter(|i| matches!(i, MountItem::Binding { .. })).count();
     let s_cnt = m.items.iter().filter(|i| matches!(i, MountItem::Signal { .. })).count();
-    let target_str = m
-        .machine_path
-        .as_deref()
-        .map(|mp| format!(" ◄──► {mp}"))
-        .unwrap_or_else(|| " (inherited)".into());
+    let target_str = if m.machines.is_empty() {
+        " (inherited)".into()
+    } else {
+        format!(" ◄──► {}", m.machines.join(", "))
+    };
     let at_str = m.at.as_deref().map(|a| format!(" @{a}")).unwrap_or_default();
     let lbl = prefix_label.map(|l| format!("{l} ")).unwrap_or_default();
 
