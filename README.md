@@ -91,7 +91,24 @@ rail chat_app (version: v1, host: "mothership/v1", mode: closed) {
 
 From that single validated `topology.v1.json`, external adapters (like `dotwork rail-mounts`) emit **Direct-DOM** (zero React), **React** (`useSyncExternalStore`), and **SwiftUI** (`@Bindable`) with full type and payload parity.
 
-### 3. Shrinking Debt Ratchet (`rail.baseline.json`)
+### 3. Scaling Large Apps (1 Root Policy + N Feature Mounts) & PR Review Cards
+
+Large apps split UI wiring into mount-only feature files (`features/*.rail`) while keeping all security authority (`cap`, `organ`, `layers`, `routes`, `always`, Airlock `trust.toml`) locked inside **one root policy file** (`app.rail`):
+
+```bash
+# Check N mount-only feature files against 1 sealed root policy
+# (rejects any `cap`/`organ`/`layers`/`routes`/`always` inside feature files,
+#  while still inheriting root `taint` and `classify secret` rules!)
+rail check --policy app.rail features/*.rail --ui ui.manifest.v1.json --machine manifests/*.json
+
+# Emit per-feature `<name>.topology.v1.json` WITHOUT touching Airlock `trust.toml`
+rail build --policy app.rail features/*.rail --ui ui.manifest.v1.json --machine manifests/*.json --out gen/
+
+# Render a Markdown-ready PR Review Card (exits 1 if any authority widened or law regressed)
+rail diff app.rail --git-base origin/main --summary
+```
+
+### 4. Shrinking Debt Ratchet (`rail.baseline.json`)
 
 ```bash
 # Onboard an existing repo without rewriting it on day 1
@@ -133,12 +150,12 @@ rail baseline prune app.rail --workspace . --baseline rail.baseline.json
 | Command | Purpose | Exit Codes |
 | :--- | :--- | :--- |
 | `rail view <app.rail>` | Render deterministic ASCII schematic of layers, organs, caps, routes, and mounts | `0` ok |
-| `rail check <app.rail> [flags]` | Verify manifests, organs, caps, taint, laws, and optional `--baseline` | `0` PASS · `1` FAIL · `3` INCOMPLETE |
-| `rail diff <head.rail> --git-base <ref>` | Fail-closed semantic authority & guardrail widening ratchet (also accepts `--base <file>`) | `0` clean · `1` widened/regressed |
-| `rail build <app.rail> --out <dir>` | Check first, then emit `topology.v1.json` + Airlock `trust.toml` (auto-sealing `<app.rail>` in `protected_files`) | `0` emitted · `1` FAIL · `3` INCOMPLETE |
+| `rail check [--policy <root.rail>] <file.rail...>` | Verify manifests, organs, caps, taint, laws, mount fragments, and optional `--baseline` | `0` PASS · `1` FAIL · `3` INCOMPLETE |
+| `rail diff <head.rail> --git-base <ref> [--summary]` | Fail-closed semantic authority & guardrail widening ratchet + Markdown PR review card | `0` clean · `1` widened/regressed |
+| `rail build [--policy <root.rail>] <file.rail...> --out <dir>` | Check first, then emit `topology.v1.json` + Airlock `trust.toml` (or per-fragment `*.topology.v1.json` in `--policy` mode without touching `trust.toml`) | `0` emitted · `1` FAIL · `3` INCOMPLETE |
 | `rail baseline init \| prune <app.rail>` | Initialize or monotonically shrink `rail.baseline.json` | `0` ok · `1` error |
 
-Key flags: `--ui <ui.manifest.v1.json>` (repeatable), `--machine <machine.manifest.v1.json>` (repeatable), `--host-schema <host.schema.json>`, `--workspace <cargo-dir>` (repeatable), `--evidence <workspace.evidence.v1.json>` (repeatable), `--baseline <rail.baseline.json>`.
+Key flags: `--policy <root.rail>`, `--ui <ui.manifest.v1.json>` (repeatable), `--machine <machine.manifest.v1.json>` (repeatable), `--host-schema <host.schema.json>`, `--workspace <dir>` (repeatable, native Cargo + pnpm/npm), `--evidence <workspace.evidence.v1.json>` (repeatable), `--baseline <rail.baseline.json>`, `--summary`.
 
 ---
 
@@ -150,7 +167,7 @@ RUSTC_WRAPPER='' cargo test --workspace
 RUSTC_WRAPPER='' cargo clippy --workspace --all-targets -- -D warnings
 RUSTC_WRAPPER='' cargo build --bin rail
 
-# Run the full 14-test cross-tool conformance & negative-fixture suite
-# (Paperclip + Tinkertank + Air Rail + Airlock, including live DOM, strict TS, and SwiftUI)
+# Run the full 16-test cross-tool conformance & negative-fixture suite
+# (Paperclip + Tinkertank + Air Rail + Airlock, including live DOM, strict TS, SwiftUI, --policy, and review cards)
 node tests/conformance.mjs
 ```

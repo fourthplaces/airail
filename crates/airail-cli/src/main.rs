@@ -43,11 +43,11 @@ fn print_usage() {
     eprintln!(
         "Air Rail (`rail`) v0.2\n\
 Usage:\n\
-  rail check    <file.rail> [--ui <ui.manifest.json>...] [--machine <machine.manifest.json>...] [--host-schema <host.schema.json>] [--workspace <dir>...] [--evidence <workspace.evidence.v1.json>...] [--baseline <rail.baseline.json>] [--git-base <ref> | --base-baseline <base.json> | --git-base-baseline <ref:path>]\n\
+  rail check    [--policy <root.rail>] <file.rail...> [--ui <ui.manifest.json>...] [--machine <machine.manifest.json>...] [--host-schema <host.schema.json>] [--workspace <dir>...] [--evidence <workspace.evidence.v1.json>...] [--baseline <rail.baseline.json>] [--git-base <ref> | --base-baseline <base.json> | --git-base-baseline <ref:path>]\n\
   rail view     <file.rail>\n\
   rail plan     <file.rail> --out <topology.v1.json>\n\
-  rail build    <file.rail> --out <dir> [--ui ...] [--machine ...] [--host-schema ...] [--workspace ... | --evidence ...]\n\
-  rail diff     <file.rail> --git-base <ref[:path]> | rail diff --git-base <ref[:path]> <file.rail> | rail diff <base.rail> <head.rail>\n\
+  rail build    [--policy <root.rail>] <file.rail...> --out <dir> [--ui ...] [--machine ...] [--host-schema ...] [--workspace ... | --evidence ...]\n\
+  rail diff     <file.rail> --git-base <ref[:path]> [--summary] | rail diff <base.rail> <head.rail> [--summary]\n\
   rail baseline init  <file.rail> [check flags...] --out <rail.baseline.json>\n\
   rail baseline prune <file.rail> [check flags...] --baseline <rail.baseline.json>"
     );
@@ -351,7 +351,8 @@ fn collect_cargo_evidence(ws_dir: &Path) -> json::Json {
 }
 
 struct ParsedCheckArgs {
-    rail_path: String,
+    rail_paths: Vec<String>,
+    policy_path: Option<PathBuf>,
     ctx: checker::CheckContext,
     baseline_path: Option<PathBuf>,
     base_baseline_path: Option<PathBuf>,
@@ -361,7 +362,8 @@ struct ParsedCheckArgs {
 }
 
 fn parse_check_args(args: &[String], cmd_name: &str) -> ParsedCheckArgs {
-    let mut rail_path: Option<String> = None;
+    let mut rail_paths: Vec<String> = Vec::new();
+    let mut policy_path: Option<PathBuf> = None;
     let mut ctx = checker::CheckContext::default();
     let mut baseline_path: Option<PathBuf> = None;
     let mut base_baseline_path: Option<PathBuf> = None;
@@ -372,6 +374,14 @@ fn parse_check_args(args: &[String], cmd_name: &str) -> ParsedCheckArgs {
 
     while i < args.len() {
         match args[i].as_str() {
+            "--policy" => {
+                let p = args.get(i + 1).unwrap_or_else(|| {
+                    eprintln!("rail {cmd_name}: --policy requires a root <policy.rail> path");
+                    process::exit(2);
+                });
+                policy_path = Some(PathBuf::from(p));
+                i += 2;
+            }
             "--workspace" => {
                 let p = args.get(i + 1).unwrap_or_else(|| {
                     eprintln!("rail {cmd_name}: --workspace requires a Cargo or TS/pnpm workspace directory");
@@ -496,19 +506,27 @@ fn parse_check_args(args: &[String], cmd_name: &str) -> ParsedCheckArgs {
                 process::exit(2);
             }
             other => {
-                rail_path = Some(other.to_string());
+                rail_paths.push(other.to_string());
                 i += 1;
             }
         }
     }
 
-    let rail_path = rail_path.unwrap_or_else(|| {
+    if rail_paths.is_empty() {
         eprintln!("rail {cmd_name}: missing <file.rail>");
         process::exit(2);
-    });
+    }
+    if policy_path.is_none() && rail_paths.len() > 1 {
+        eprintln!(
+            "rail {cmd_name}: multiple .rail files require --policy <root.rail> (got {} files)",
+            rail_paths.len()
+        );
+        process::exit(2);
+    }
 
     ParsedCheckArgs {
-        rail_path,
+        rail_paths,
+        policy_path,
         ctx,
         baseline_path,
         base_baseline_path,
@@ -535,7 +553,69 @@ fn load_baseline_file(p: &Path) -> Vec<baseline::BaselineEntry> {
 
 fn cmd_check(args: &[String]) {
     let parsed = parse_check_args(args, "check");
-    let (rail, _) = load_rail(&parsed.rail_path);
+
+    if let Some(policy_path) = &parsed.policy_path {
+        let policy_str = policy_path.to_string_lossy().to_string();
+        let (policy_rail, _) = load_rail(&policy_str);
+        let mut any_fail = false;
+        let mut any_incomplete = false;
+        let mut total_mounts = 0usize;
+
+        for frag_path in &parsed.rail_paths {
+            let (frag_rail, _) = load_rail(frag_path);
+            let report = checker::check_mount_fragment(&frag_rail, &policy_rail, &parsed.ctx);
+            match report.outcome {
+                checker::CheckOutcome::Pass => {
+                    total_mounts += frag_rail.mounts.len();
+                    println!(
+                        "  ✓ {frag_path} ({}, {} mount(s))",
+                        frag_rail.name,
+                        frag_rail.mounts.len()
+                    );
+                }
+                checker::CheckOutcome::Incomplete => {
+                    any_incomplete = true;
+                    for d in &report.diagnostics {
+                        eprintln!("[{frag_path}] {d}");
+                    }
+                }
+                checker::CheckOutcome::Fail => {
+                    any_fail = true;
+                    for d in &report.diagnostics {
+                        eprintln!("[{frag_path}] {d}");
+                    }
+                }
+            }
+        }
+
+        if any_fail {
+            eprintln!(
+                "rail check: FAIL across {} mount fragment(s) against policy '{}'",
+                parsed.rail_paths.len(),
+                policy_rail.name
+            );
+            process::exit(1);
+        }
+        if any_incomplete {
+            eprintln!(
+                "rail check: INCOMPLETE across {} mount fragment(s) against policy '{}' (mode: {})",
+                parsed.rail_paths.len(),
+                policy_rail.name,
+                policy_rail.mode.as_str()
+            );
+            process::exit(3);
+        }
+        println!(
+            "rail check: PASS ({} fragment(s), {} mount(s), policy: '{}', mode: {})",
+            parsed.rail_paths.len(),
+            total_mounts,
+            policy_rail.name,
+            policy_rail.mode.as_str()
+        );
+        return;
+    }
+
+    let (rail, _) = load_rail(&parsed.rail_paths[0]);
     let mut report = checker::check_rail(&rail, &parsed.ctx);
 
     if let Some(b1_path) = &parsed.baseline_path {
@@ -612,7 +692,7 @@ fn cmd_view(args: &[String]) {
 fn cmd_plan(args: &[String]) {
     let parsed = parse_check_args(args, "plan");
     let out_file = parsed.out_path.unwrap_or_else(|| PathBuf::from("topology.v1.json"));
-    let (rail, src) = load_rail(&parsed.rail_path);
+    let (rail, src) = load_rail(&parsed.rail_paths[0]);
     let report = checker::check_rail(&rail, &parsed.ctx);
     let errors: Vec<_> = report.errors().collect();
     if !errors.is_empty() {
@@ -635,7 +715,55 @@ fn cmd_plan(args: &[String]) {
 fn cmd_build(args: &[String]) {
     let parsed = parse_check_args(args, "build");
     let out_dir = parsed.out_path.unwrap_or_else(|| PathBuf::from("gen"));
-    let (rail, src) = load_rail(&parsed.rail_path);
+
+    if let Some(policy_path) = &parsed.policy_path {
+        let policy_str = policy_path.to_string_lossy().to_string();
+        let (policy_rail, _) = load_rail(&policy_str);
+        fs::create_dir_all(&out_dir).unwrap_or_else(|e| {
+            eprintln!("rail build: failed to create '{}': {e}", out_dir.display());
+            process::exit(1);
+        });
+        let mut written = Vec::new();
+        for frag_path in &parsed.rail_paths {
+            let (frag_rail, frag_src) = load_rail(frag_path);
+            let report = checker::check_mount_fragment(&frag_rail, &policy_rail, &parsed.ctx);
+            match report.outcome {
+                checker::CheckOutcome::Pass => {}
+                checker::CheckOutcome::Incomplete => {
+                    for d in &report.diagnostics {
+                        eprintln!("[{frag_path}] {d}");
+                    }
+                    eprintln!("rail build: INCOMPLETE for '{frag_path}' against policy '{}'", policy_rail.name);
+                    process::exit(3);
+                }
+                checker::CheckOutcome::Fail => {
+                    for d in &report.diagnostics {
+                        eprintln!("[{frag_path}] {d}");
+                    }
+                    process::exit(1);
+                }
+            }
+            let (effective, _) = checker::compose_mount_fragment(&frag_rail, &policy_rail);
+            let topo_json = emit::emit_topology_json(&effective, &frag_src);
+            let file_name = format!("{}.topology.v1.json", effective.name);
+            let dest = out_dir.join(&file_name);
+            fs::write(&dest, topo_json).unwrap_or_else(|e| {
+                eprintln!("rail build: failed to write '{}': {e}", dest.display());
+                process::exit(1);
+            });
+            written.push(file_name);
+        }
+        println!(
+            "rail build: wrote {} fragment topology file(s) ({}) to '{}' under policy '{}' (trust.toml untouched)",
+            written.len(),
+            written.join(", "),
+            out_dir.display(),
+            policy_rail.name
+        );
+        return;
+    }
+
+    let (rail, src) = load_rail(&parsed.rail_paths[0]);
 
     // Run full check (fails on FAIL or INCOMPLETE in closed mode — no unverified build outputs!)
     let report = checker::check_rail(&rail, &parsed.ctx);
@@ -658,7 +786,7 @@ fn cmd_build(args: &[String]) {
 
     // Seal the source `.rail` path into Airlock's `protected_files` when clean & repo-relative
     // so an agent cannot widen `.rail` and regenerate `trust.toml` without operator re-signing.
-    let protected_rel = repo_relative_path(Path::new(&parsed.rail_path));
+    let protected_rel = repo_relative_path(Path::new(&parsed.rail_paths[0]));
     let protected_slice: Vec<&str> = protected_rel.iter().map(String::as_str).collect();
     let trust_toml = match emit::emit_airlock_trust_toml_with_protected(&rail, &src, &protected_slice) {
         Ok(t) => t,
@@ -686,23 +814,27 @@ fn cmd_build(args: &[String]) {
 
 fn cmd_diff(args: &[String]) {
     let mut git_base: Option<String> = None;
+    let mut summary = false;
     let mut positional: Vec<String> = Vec::new();
     let mut i = 0;
     while i < args.len() {
         if args[i] == "--git-base" {
             let Some(v) = args.get(i + 1) else {
-                eprintln!("Usage: rail diff <head.rail> --git-base <ref[:path]> | rail diff <base.rail> <head.rail>");
+                eprintln!("Usage: rail diff <head.rail> --git-base <ref[:path]> [--summary] | rail diff <base.rail> <head.rail> [--summary]");
                 process::exit(2);
             };
             git_base = Some(v.clone());
             i += 2;
         } else if args[i] == "--base" {
             let Some(v) = args.get(i + 1) else {
-                eprintln!("Usage: rail diff <head.rail> --base <base.rail>");
+                eprintln!("Usage: rail diff <head.rail> --base <base.rail> [--summary]");
                 process::exit(2);
             };
             positional.insert(0, v.clone());
             i += 2;
+        } else if args[i] == "--summary" {
+            summary = true;
+            i += 1;
         } else {
             positional.push(args[i].clone());
             i += 1;
@@ -711,7 +843,7 @@ fn cmd_diff(args: &[String]) {
 
     let (base_src, head_path) = if let Some(git_ref) = git_base {
         let Some(head) = positional.first() else {
-            eprintln!("Usage: rail diff <head.rail> --git-base <ref[:path]>");
+            eprintln!("Usage: rail diff <head.rail> --git-base <ref[:path]> [--summary]");
             process::exit(2);
         };
         let git_spec = if git_ref.contains(':') {
@@ -735,7 +867,7 @@ fn cmd_diff(args: &[String]) {
         });
         (b, positional[1].clone())
     } else {
-        eprintln!("Usage: rail diff <head.rail> --git-base <ref[:path]> | rail diff <base.rail> <head.rail>");
+        eprintln!("Usage: rail diff <head.rail> --git-base <ref[:path]> [--summary] | rail diff <base.rail> <head.rail> [--summary]");
         process::exit(2);
     };
 
@@ -745,7 +877,12 @@ fn cmd_diff(args: &[String]) {
     });
     let (head_rail, _) = load_rail(&head_path);
     let findings = diff::semantic_diff(&base_rail, &head_rail);
-    if findings.is_empty() {
+    if summary {
+        print!("{}", diff::render_review_card(&base_rail, &head_rail, &findings));
+        if !findings.is_empty() {
+            process::exit(1);
+        }
+    } else if findings.is_empty() {
         println!("rail diff: OK (no capability widenings or invariant regressions)");
     } else {
         for f in &findings {
@@ -761,7 +898,7 @@ fn cmd_baseline(args: &[String]) {
         process::exit(2);
     };
     let parsed = parse_check_args(&args[1..], &format!("baseline {sub}"));
-    let (rail, _) = load_rail(&parsed.rail_path);
+    let (rail, _) = load_rail(&parsed.rail_paths[0]);
     let report = checker::check_rail(&rail, &parsed.ctx);
 
     if report.diagnostics.iter().any(|d| d.severity == checker::Severity::Incomplete) {

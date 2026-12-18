@@ -684,3 +684,111 @@ fn check_mount_diff(base: &[MountBlock], head: &[MountBlock], findings: &mut Vec
         }
     }
 }
+
+/// Render a concise, Markdown-ready PR Review Card comparing `base` and `head` `.rail` files.
+/// Suitable for terminal output, GitHub PR comments, or `$GITHUB_STEP_SUMMARY`.
+pub fn render_review_card(base: &RailFile, head: &RailFile, findings: &[DiffFinding]) -> String {
+    fn summarize_mounts(mounts: &[MountBlock], out: &mut BTreeMap<String, (usize, usize, usize, usize)>) {
+        fn walk(m: &MountBlock, prefix: &str, out: &mut BTreeMap<String, (usize, usize, usize, usize)>) {
+            let key = if prefix.is_empty() {
+                m.component.clone()
+            } else {
+                format!("{prefix}/{}", m.component)
+            };
+            let (mut binds, mut sigs, mut eachs, mut subs) = (0, 0, 0, 0);
+            for item in &m.items {
+                match item {
+                    MountItem::Binding { .. } => binds += 1,
+                    MountItem::Signal { .. } => sigs += 1,
+                    MountItem::Each { .. } => eachs += 1,
+                    MountItem::SubMount(sub) | MountItem::WhenMount { mount: sub, .. } => {
+                        subs += 1;
+                        walk(sub, &key, out);
+                    }
+                    MountItem::MatchMount { cases, .. } => {
+                        subs += cases.len();
+                        for c in cases {
+                            walk(&c.mount, &key, out);
+                        }
+                    }
+                }
+            }
+            out.insert(key, (binds, sigs, eachs, subs));
+        }
+        for m in mounts {
+            walk(m, "", out);
+        }
+    }
+
+    let mut out = String::new();
+    out.push_str(&format!("## Air Rail Review — `{}`\n\n", head.name));
+    if findings.is_empty() {
+        out.push_str("- **Verdict:** SAFE (0 authority widenings or invariant regressions)\n");
+    } else {
+        out.push_str(&format!(
+            "- **Verdict:** BLOCKED ({} authority widening(s) / regression(s))\n",
+            findings.len()
+        ));
+    }
+
+    out.push_str("\n### Authority & Policy Delta\n");
+    if findings.is_empty() {
+        out.push_str("- None (no cap, budget, egress, FS scope, organ, or law widenings)\n");
+    } else {
+        for f in findings {
+            out.push_str(&format!("- {f}\n"));
+        }
+    }
+
+    let mut base_mounts = BTreeMap::new();
+    let mut head_mounts = BTreeMap::new();
+    summarize_mounts(&base.mounts, &mut base_mounts);
+    summarize_mounts(&head.mounts, &mut head_mounts);
+    let mut mount_lines = Vec::new();
+    for (k, &(b, s, e, u)) in &head_mounts {
+        match base_mounts.get(k) {
+            None => mount_lines.push(format!(
+                "- `+ mount {k}` ({b} bindings, {s} signals, {e} each, {u} submounts)"
+            )),
+            Some(&prev) if prev != (b, s, e, u) => mount_lines.push(format!(
+                "- `~ mount {k}` ({}->{b} bindings, {}->{s} signals, {}->{e} each, {}->{u} submounts)",
+                prev.0, prev.1, prev.2, prev.3
+            )),
+            _ => {}
+        }
+    }
+    for k in base_mounts.keys() {
+        if !head_mounts.contains_key(k) {
+            mount_lines.push(format!("- `- mount {k}` (removed)"));
+        }
+    }
+    out.push_str("\n### Screens & Wiring Delta\n");
+    if mount_lines.is_empty() {
+        out.push_str("- No mount changes\n");
+    } else {
+        for line in mount_lines {
+            out.push_str(&line);
+            out.push('\n');
+        }
+    }
+
+    let taint_cnt = head
+        .caps
+        .iter()
+        .filter(|c| matches!(c, CapItem::Taint { .. }))
+        .count();
+    let classify_cnt = head
+        .caps
+        .iter()
+        .filter(|c| matches!(c, CapItem::Classify { .. }))
+        .count();
+    out.push_str(&format!(
+        "\n### Policy Guardrails\n- Mode: `{}` · {} taint rule(s) · {} classification rule(s) · {} organ(s) · {} always law(s)\n",
+        head.mode.as_str(),
+        taint_cnt,
+        classify_cnt,
+        head.organs.len(),
+        head.always.len()
+    ));
+    out
+}

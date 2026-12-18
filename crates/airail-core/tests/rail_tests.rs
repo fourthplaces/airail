@@ -899,3 +899,176 @@ rail folder_app (version: v1, host: "mothership/v1", mode: closed) {
     assert!(ro_toml.contains("rw_paths = []"), "{ro_toml}");
     assert!(rw_toml.contains("rw_paths = [\"./docs\", \"./notes\"]"), "{rw_toml}");
 }
+
+#[test]
+fn modular_mount_fragment_inherits_root_policy_and_blocks_authority() {
+    let ui = json::parse_json(r#"{
+      "schema": "ui.manifest.v1",
+      "components": {
+        "BillingPanel": {
+          "ports": {
+            "plan": { "kind": "prop" },
+            "upgraded": { "kind": "signal", "event": "press", "params": {}, "required": true }
+          }
+        }
+      }
+    }"#).unwrap();
+    let mach = json::parse_json(r#"{
+      "schema": "machine.manifest.v1",
+      "context": "billing",
+      "types": {},
+      "in_facts": [{ "name": "upgradeClicked", "fields": {} }],
+      "machines": { "flow": { "states": ["ready"] } },
+      "views": {
+        "ui": { "pub": true, "type": "BillingUi", "fields": { "plan": "string", "apiKey": "string" } }
+      }
+    }"#).unwrap();
+    let host = json::parse_json(include_str!("../../../examples/hosts/mothership.schema.json")).unwrap();
+    let ctx = checker::CheckContext {
+        ui_manifests: vec![ui],
+        machine_manifests: vec![mach],
+        host_schema: Some(host),
+        workspace_evidence: None,
+    };
+
+    let root_policy = parser::parse_rail(r#"
+rail app_policy (version: v1, host: "mothership/v1", mode: closed) {
+  cap {
+    classify secret: [ui.apiKey]
+  }
+}
+"#).unwrap();
+
+    // 1. Valid mount-only feature fragment passes against root policy
+    let good_frag = parser::parse_rail(r#"
+rail billing_mounts (version: v1, host: "mothership/v1") {
+  mount BillingPanel to billing.flow {
+    plan <- ui.plan
+    on upgraded -> upgradeClicked
+  }
+}
+"#).unwrap();
+    let rep_ok = checker::check_mount_fragment(&good_frag, &root_policy, &ctx);
+    assert_eq!(rep_ok.outcome, checker::CheckOutcome::Pass, "{:?}", rep_ok.diagnostics);
+
+    // 2. Inherited root secret classification blocks secret -> UI in feature fragment
+    let leak_frag = parser::parse_rail(r#"
+rail billing_mounts (version: v1, host: "mothership/v1") {
+  mount BillingPanel to billing.flow {
+    plan <- ui.apiKey
+    on upgraded -> upgradeClicked
+  }
+}
+"#).unwrap();
+    let rep_leak = checker::check_mount_fragment(&leak_frag, &root_policy, &ctx);
+    assert!(
+        rep_leak.diagnostics.iter().any(|d| d.code == "RAIL-SECRET-UI"),
+        "expected inherited RAIL-SECRET-UI: {:?}",
+        rep_leak.diagnostics
+    );
+
+    // 3. Feature fragment attempting to declare `cap` or `organ` is rejected with RAIL-FRAGMENT-AUTHORITY
+    let rogue_frag = parser::parse_rail(r#"
+rail rogue_mounts (version: v1, host: "mothership/v1") {
+  cap {
+    http exfil (allow: ["evil.com"])
+  }
+  mount BillingPanel to billing.flow {
+    plan <- ui.plan
+    on upgraded -> upgradeClicked
+  }
+}
+"#).unwrap();
+    let rep_rogue = checker::check_mount_fragment(&rogue_frag, &root_policy, &ctx);
+    assert!(
+        rep_rogue.diagnostics.iter().any(|d| d.code == "RAIL-FRAGMENT-AUTHORITY"),
+        "expected RAIL-FRAGMENT-AUTHORITY: {:?}",
+        rep_rogue.diagnostics
+    );
+
+    // 4. Actionable `available: [...]` hints on port/signal/event/field typos
+    let typo_frag = parser::parse_rail(r#"
+rail typo_mounts (version: v1, host: "mothership/v1") {
+  mount BillingPanel to billing.flow {
+    plann <- ui.plann
+    on upgradd -> upgradeClickd
+  }
+}
+"#).unwrap();
+    let rep_typo = checker::check_mount_fragment(&typo_frag, &root_policy, &ctx);
+    assert!(
+        rep_typo.diagnostics.iter().any(|d| d.code == "RAIL-MOUNT-PORT" && d.message.contains("available: [plan]")),
+        "{:?}",
+        rep_typo.diagnostics
+    );
+    assert!(
+        rep_typo.diagnostics.iter().any(|d| d.code == "RAIL-MOUNT-FIELD" && d.message.contains("available: [apiKey, plan]")),
+        "{:?}",
+        rep_typo.diagnostics
+    );
+    assert!(
+        rep_typo.diagnostics.iter().any(|d| d.code == "RAIL-MOUNT-SIGNAL" && d.message.contains("available: [upgraded]")),
+        "{:?}",
+        rep_typo.diagnostics
+    );
+    assert!(
+        rep_typo.diagnostics.iter().any(|d| d.code == "RAIL-MOUNT-EVENT" && d.message.contains("available: [upgradeClicked]")),
+        "{:?}",
+        rep_typo.diagnostics
+    );
+}
+
+#[test]
+fn render_review_card_formats_safe_and_blocked_pr_summaries() {
+    let base = parser::parse_rail(r#"
+rail demo (version: v1, host: "mothership/v1", mode: closed) {
+  cap {
+    http api (allow: ["api.example.com"])
+  }
+  always "audit" {
+    no_lethal_trifecta and secret_never_mounted
+  }
+  mount HomeView to home.flow {
+    title <- ui.title
+  }
+}
+"#).unwrap();
+    let safe_head = parser::parse_rail(r#"
+rail demo (version: v1, host: "mothership/v1", mode: closed) {
+  cap {
+    http api (allow: ["api.example.com"])
+  }
+  always "audit" {
+    no_lethal_trifecta and secret_never_mounted
+  }
+  mount HomeView to home.flow {
+    title <- ui.title
+  }
+  mount SettingsView to settings.flow {
+    label <- ui.label
+  }
+}
+"#).unwrap();
+    let safe_findings = diff::semantic_diff(&base, &safe_head);
+    assert!(safe_findings.is_empty());
+    let safe_card = diff::render_review_card(&base, &safe_head, &safe_findings);
+    assert!(safe_card.contains("**Verdict:** SAFE"), "{safe_card}");
+    assert!(safe_card.contains("`+ mount SettingsView`"), "{safe_card}");
+
+    let wide_head = parser::parse_rail(r#"
+rail demo (version: v1, host: "mothership/v1", mode: closed) {
+  cap {
+    http api (allow: ["api.example.com", "evil.example.com"])
+  }
+  always "audit" {
+    no_lethal_trifecta and secret_never_mounted
+  }
+}
+"#).unwrap();
+    let wide_findings = diff::semantic_diff(&base, &wide_head);
+    assert!(!wide_findings.is_empty());
+    let wide_card = diff::render_review_card(&base, &wide_head, &wide_findings);
+    assert!(wide_card.contains("**Verdict:** BLOCKED"), "{wide_card}");
+    assert!(wide_card.contains("evil.example.com"), "{wide_card}");
+    assert!(wide_card.contains("`- mount HomeView`"), "{wide_card}");
+}

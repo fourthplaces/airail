@@ -168,6 +168,172 @@ pub fn check_rail(rail: &RailFile, ctx: &CheckContext) -> CheckReport {
     CheckReport { outcome, diagnostics: diags }
 }
 
+/// Compose a mount-only feature `.rail` fragment with its root security/architecture policy `.rail`.
+///
+/// Enforces the modular security invariant:
+/// - Feature fragments may ONLY declare `mount` blocks (zero `cap`, `organ`, `layers`, `routes`, `always`).
+/// - Feature fragments ALWAYS inherit the root policy's `mode`, `host`, and `taint`/`classify` rules.
+/// - Returns `(effective_rail, fragment_authority_errors)`.
+pub fn compose_mount_fragment(fragment: &RailFile, policy: &RailFile) -> (RailFile, Vec<Diagnostic>) {
+    let mut diags = Vec::new();
+    if !fragment.caps.is_empty() {
+        diags.push(Diagnostic::err_id(
+            "RAIL-FRAGMENT-AUTHORITY",
+            fragment.span.line,
+            &fragment.name,
+            Some("cap".into()),
+            format!("fragment:{}:cap", fragment.name),
+            format!(
+                "feature rail '{}' cannot declare `cap` blocks; capabilities belong exclusively in root policy '{}'",
+                fragment.name, policy.name
+            ),
+        ));
+    }
+    if !fragment.organs.is_empty() {
+        diags.push(Diagnostic::err_id(
+            "RAIL-FRAGMENT-AUTHORITY",
+            fragment.span.line,
+            &fragment.name,
+            Some("organ".into()),
+            format!("fragment:{}:organ", fragment.name),
+            format!(
+                "feature rail '{}' cannot declare `organ` blocks; module architecture belongs exclusively in root policy '{}'",
+                fragment.name, policy.name
+            ),
+        ));
+    }
+    if !fragment.layers.is_empty() {
+        diags.push(Diagnostic::err_id(
+            "RAIL-FRAGMENT-AUTHORITY",
+            fragment.span.line,
+            &fragment.name,
+            Some("layers".into()),
+            format!("fragment:{}:layers", fragment.name),
+            format!(
+                "feature rail '{}' cannot declare `layers`; layers belong exclusively in root policy '{}'",
+                fragment.name, policy.name
+            ),
+        ));
+    }
+    if !fragment.routes.is_empty() {
+        diags.push(Diagnostic::err_id(
+            "RAIL-FRAGMENT-AUTHORITY",
+            fragment.span.line,
+            &fragment.name,
+            Some("routes".into()),
+            format!("fragment:{}:routes", fragment.name),
+            format!(
+                "feature rail '{}' cannot declare `routes`; cross-organ routes belong exclusively in root policy '{}'",
+                fragment.name, policy.name
+            ),
+        ));
+    }
+    if !fragment.always.is_empty() {
+        diags.push(Diagnostic::err_id(
+            "RAIL-FRAGMENT-AUTHORITY",
+            fragment.span.line,
+            &fragment.name,
+            Some("always".into()),
+            format!("fragment:{}:always", fragment.name),
+            format!(
+                "feature rail '{}' cannot declare `always` laws; global laws belong exclusively in root policy '{}'",
+                fragment.name, policy.name
+            ),
+        ));
+    }
+    if !fragment.sockets.is_empty() {
+        diags.push(Diagnostic::err_id(
+            "RAIL-FRAGMENT-AUTHORITY",
+            fragment.span.line,
+            &fragment.name,
+            Some("socket".into()),
+            format!("fragment:{}:socket", fragment.name),
+            format!(
+                "feature rail '{}' cannot declare `socket` contracts; extension sockets belong exclusively in root policy '{}'",
+                fragment.name, policy.name
+            ),
+        ));
+    }
+
+    // Inherit root policy mode, host, and taint/classify rules (never external resource caps so
+    // fragment check doesn't require host_schema unless explicitly provided, while STILL enforcing
+    // every `taint` and `classify secret/pii` rule from root policy!).
+    let inherited_caps: Vec<CapItem> = policy
+        .caps
+        .iter()
+        .filter(|c| matches!(c, CapItem::Taint { .. } | CapItem::Classify { .. } | CapItem::Forbid { .. }))
+        .cloned()
+        .collect();
+
+    let effective = RailFile {
+        name: fragment.name.clone(),
+        version: fragment.version.clone(),
+        host: policy.host.clone(),
+        mode: policy.mode,
+        attrs: fragment.attrs.clone(),
+        includes: Vec::new(),
+        layers: Vec::new(),
+        caps: inherited_caps,
+        organs: Vec::new(),
+        routes: Vec::new(),
+        sockets: Vec::new(),
+        mounts: fragment.mounts.clone(),
+        always: Vec::new(),
+        span: fragment.span,
+    };
+    (effective, diags)
+}
+
+/// Check a mount-only feature `.rail` fragment against its root policy `.rail`.
+pub fn check_mount_fragment(
+    fragment: &RailFile,
+    policy: &RailFile,
+    ctx: &CheckContext,
+) -> CheckReport {
+    let (effective, mut diags) = compose_mount_fragment(fragment, policy);
+    let inner = check_rail(&effective, ctx);
+    diags.extend(inner.diagnostics);
+    let has_error = diags.iter().any(|d| d.severity == Severity::Error);
+    let has_incomplete = diags.iter().any(|d| d.severity == Severity::Incomplete);
+    let outcome = if has_error {
+        CheckOutcome::Fail
+    } else if has_incomplete {
+        CheckOutcome::Incomplete
+    } else {
+        CheckOutcome::Pass
+    };
+    CheckReport { outcome, diagnostics: diags }
+}
+
+fn format_available_list<S: AsRef<str>>(items: &[S]) -> String {
+    if items.is_empty() {
+        String::new()
+    } else {
+        let joined: Vec<&str> = items.iter().map(AsRef::as_ref).collect();
+        format!(" (available: [{}])", joined.join(", "))
+    }
+}
+
+fn list_ui_ports(comp: &Json, kind_filter: Option<&str>) -> Vec<String> {
+    comp.get("ports")
+        .and_then(Json::as_obj)
+        .map(|ports| {
+            ports
+                .iter()
+                .filter(|(_, v)| {
+                    let k = v.get("kind").and_then(Json::as_str);
+                    match kind_filter {
+                        Some("bindable") => k != Some("signal"),
+                        Some(want) => k == Some(want),
+                        None => true,
+                    }
+                })
+                .map(|(name, _)| name.clone())
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
 fn check_manifest_schemas(rail: &RailFile, ctx: &CheckContext, diags: &mut Vec<Diagnostic>) {
     for (idx, m) in ctx.ui_manifests.iter().enumerate() {
         if m.get("schema").and_then(Json::as_str) != Some("ui.manifest.v1") {
@@ -1112,14 +1278,17 @@ fn check_mount_block(
                 let resolved_ctx = check_scoped_view_path(&scope, &mb.component, from, *span, diags);
                 if let Some(comp) = ui_comp {
                     match lookup_port(comp, port) {
-                        None => diags.push(Diagnostic::err_id(
-                            "RAIL-MOUNT-PORT",
-                            span.line,
-                            &mb.component,
-                            Some(port.clone()),
-                            format!("mount:{}:port:{port}", mb.component),
-                            format!("port '{port}' not declared on target '{}'", mb.component),
-                        )),
+                        None => {
+                            let hint = format_available_list(&list_ui_ports(comp, Some("bindable")));
+                            diags.push(Diagnostic::err_id(
+                                "RAIL-MOUNT-PORT",
+                                span.line,
+                                &mb.component,
+                                Some(port.clone()),
+                                format!("mount:{}:port:{port}", mb.component),
+                                format!("port '{port}' not declared on target '{}'{}", mb.component, hint),
+                            ));
+                        }
                         Some(pinfo) => {
                             if let Some(mc) = resolved_ctx
                                 && pinfo.kind == "variant"
@@ -1155,14 +1324,17 @@ fn check_mount_block(
                 let mut ui_sig_params: Option<BTreeMap<String, String>> = None;
                 if let Some(comp) = ui_comp {
                     match lookup_ui_signal_params(comp, signal) {
-                        None => diags.push(Diagnostic::err_id(
-                            "RAIL-MOUNT-SIGNAL",
-                            span.line,
-                            &mb.component,
-                            Some(signal.clone()),
-                            format!("mount:{}:signal:{signal}", mb.component),
-                            format!("declared signal '{signal}' not found on target '{}'", mb.component),
-                        )),
+                        None => {
+                            let hint = format_available_list(&list_ui_ports(comp, Some("signal")));
+                            diags.push(Diagnostic::err_id(
+                                "RAIL-MOUNT-SIGNAL",
+                                span.line,
+                                &mb.component,
+                                Some(signal.clone()),
+                                format!("mount:{}:signal:{signal}", mb.component),
+                                format!("declared signal '{signal}' not found on target '{}'{}", mb.component, hint),
+                            ));
+                        }
                         Some(params) => ui_sig_params = Some(params),
                     }
                 }
@@ -1177,6 +1349,8 @@ fn check_mount_block(
                     )),
                     Ok((Some(fc), fact_name)) => {
                         if fc.ctx_json.is_some() && !fc.valid_in_facts.contains(fact_name) {
+                            let avail: Vec<String> = fc.valid_in_facts.iter().cloned().collect();
+                            let hint = format_available_list(&avail);
                             diags.push(Diagnostic::err_id(
                                 "RAIL-MOUNT-EVENT",
                                 call.span.line,
@@ -1184,8 +1358,8 @@ fn check_mount_block(
                                 Some(call.fact.clone()),
                                 format!("mount:{}:event:{}", mb.component, call.fact),
                                 format!(
-                                    "signal target '{fact_name}' is not an `in` fact on context '{}'",
-                                    fc.ctx_name
+                                    "signal target '{fact_name}' is not an `in` fact on context '{}'{}",
+                                    fc.ctx_name, hint
                                 ),
                             ));
                         }
@@ -1626,13 +1800,17 @@ fn check_item_path(
             && !ef.is_empty()
             && !ef.contains_key(field)
         {
+            let avail: Vec<&str> = ef.keys().map(String::as_str).collect();
             diags.push(Diagnostic::err_id(
                 "RAIL-MOUNT-FIELD",
                 span.line,
                 "row",
                 Some(field.to_string()),
                 format!("row:field:{field}"),
-                format!("field '{field}' in '{path}' not found on `each` element struct"),
+                format!(
+                    "field '{field}' in '{path}' not found on `each` element struct{}",
+                    format_available_list(&avail)
+                ),
             ));
         }
     } else {
@@ -1646,26 +1824,34 @@ fn check_view_path(m_ctx: Option<&Json>, path: &str, span: Span, diags: &mut Vec
     let Some(view_name) = parts.next() else { return };
     let Some(views) = ctx.get("views").and_then(Json::as_obj) else { return };
     let Some(view_obj) = views.get(view_name) else {
+        let avail: Vec<&str> = views.keys().map(String::as_str).collect();
         diags.push(Diagnostic::err_id(
             "RAIL-MOUNT-VIEW",
             span.line,
             view_name,
             Some(path.to_string()),
             format!("view:{view_name}"),
-            format!("view '{view_name}' in '{path}' not found in machine manifest"),
+            format!(
+                "view '{view_name}' in '{path}' not found in machine manifest{}",
+                format_available_list(&avail)
+            ),
         ));
         return;
     };
     if let Some(field) = parts.next()
         && let Some(fields) = view_obj.get("fields").and_then(Json::as_obj)
             && !fields.is_empty() && !fields.contains_key(field) {
+                let avail: Vec<&str> = fields.keys().map(String::as_str).collect();
                 diags.push(Diagnostic::err_id(
                     "RAIL-MOUNT-FIELD",
                     span.line,
                     view_name,
                     Some(field.to_string()),
                     format!("view:{view_name}:field:{field}"),
-                    format!("field '{field}' in '{path}' not found on view '{view_name}'"),
+                    format!(
+                        "field '{field}' in '{path}' not found on view '{view_name}'{}",
+                        format_available_list(&avail)
+                    ),
                 ));
             }
 }

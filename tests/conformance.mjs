@@ -1047,5 +1047,203 @@ await test('1-Command CI Ergonomics: native polyglot --workspace (Cargo+pnpm) + 
   assert.ok(fs.existsSync(path.join(outDir, 'card.pc.css')), 'missing card.pc.css');
 });
 
+await test('Reviewer Ergonomics & Scaling: --policy modular .rail fragments + rail diff --summary + fail-closed machine diff --git-base', () => {
+  const modDir = path.join(tmpDir, 'modular_review');
+  const featDir = path.join(modDir, 'features');
+  const machDir = path.join(modDir, 'machines');
+  const genDir = path.join(modDir, 'gen');
+  fs.mkdirSync(featDir, { recursive: true });
+  fs.mkdirSync(machDir, { recursive: true });
+  fs.mkdirSync(genDir, { recursive: true });
+
+  // Root policy owns ALL authority & secret classification (never touched by feature PRs)
+  const rootPolicy = path.join(modDir, 'app.rail');
+  fs.writeFileSync(rootPolicy, `rail app_policy (version: v1, host: "mothership/v1", mode: closed) {
+  cap {
+    http api (allow: ["api.example.com"])
+    classify secret: [ui.secretToken]
+  }
+  always "policy guard" {
+    no_lethal_trifecta and secret_never_mounted
+  }
+}
+`);
+
+  // UI & Machine manifests for 2 independent feature screens
+  const uiManifest = path.join(modDir, 'ui.manifest.v1.json');
+  fs.writeFileSync(uiManifest, JSON.stringify({
+    schema: 'ui.manifest.v1',
+    components: {
+      ChatPanel: {
+        ports: {
+          heading: { kind: 'prop' },
+          sent: { kind: 'signal', event: 'press', params: {}, required: true },
+        },
+      },
+      SettingsPanel: {
+        ports: {
+          plan: { kind: 'prop' },
+          saved: { kind: 'signal', event: 'press', params: {}, required: true },
+        },
+      },
+    },
+  }));
+
+  const chatMachFile = path.join(machDir, 'chat.machine');
+  fs.writeFileSync(chatMachFile, `context chat (layer: domain, reaches: [api]) {
+  struct ChatUi { heading: string, secretToken: string }
+  in sendClicked
+  machine flow {
+    states initial idle {
+      idle { on sendClicked -> sending }
+      sending {
+        on post.ok -> idle
+        on post.fail -> idle
+      }
+    }
+    property "never send twice concurrently"
+  }
+  effect post (in: sending, deadline: 5000ms, uses: [api]) {
+    on enter sending
+    ok ()
+    fail ()
+  }
+  pub view ui: ChatUi reads flow
+}
+`);
+  const settingsMachFile = path.join(machDir, 'settings.machine');
+  fs.writeFileSync(settingsMachFile, `context settings (layer: domain) {
+  struct SettingsUi { plan: string }
+  in saveClicked
+  machine flow {
+    states initial ready { ready { on saveClicked } }
+  }
+  pub view ui: SettingsUi reads flow
+}
+`);
+  assert.equal(run(BINS.machine, ['inspect', '--json', '--out', genDir, '--dir', machDir]).code, 0);
+
+  // Two mount-only feature fragments
+  const chatFeat = path.join(featDir, 'chat.rail');
+  fs.writeFileSync(chatFeat, `rail chat_mounts (version: v1, host: "mothership/v1") {
+  mount ChatPanel to chat.flow {
+    heading <- ui.heading
+    on sent -> sendClicked
+  }
+}
+`);
+  const settingsFeat = path.join(featDir, 'settings.rail');
+  fs.writeFileSync(settingsFeat, `rail settings_mounts (version: v1, host: "mothership/v1") {
+  mount SettingsPanel to settings.flow {
+    plan <- ui.plan
+    on saved -> saveClicked
+  }
+}
+`);
+
+  // 1. Multi-fragment `rail check --policy app.rail features/*.rail` PASSES
+  const modChk = run(BINS.rail, [
+    'check', '--policy', rootPolicy, chatFeat, settingsFeat,
+    '--ui', uiManifest,
+    '--machine', path.join(genDir, 'chat.manifest.v1.json'),
+    '--machine', path.join(genDir, 'settings.manifest.v1.json'),
+  ]);
+  assert.equal(modChk.code, 0, modChk.combined);
+  assert.ok(modChk.combined.includes('2 fragment(s), 2 mount(s)'), modChk.combined);
+
+  // 2. Fragment cannot declare `cap` (RAIL-FRAGMENT-AUTHORITY)
+  const rogueFeat = path.join(featDir, 'rogue.rail');
+  fs.writeFileSync(rogueFeat, `rail rogue (version: v1, host: "mothership/v1") {
+  cap { http bad (allow: ["evil.com"]) }
+  mount ChatPanel to chat.flow {
+    heading <- ui.heading
+    on sent -> sendClicked
+  }
+}
+`);
+  const rogueChk = run(BINS.rail, [
+    'check', '--policy', rootPolicy, rogueFeat,
+    '--ui', uiManifest,
+    '--machine', path.join(genDir, 'chat.manifest.v1.json'),
+  ]);
+  assert.equal(rogueChk.code, 1, rogueChk.combined);
+  assert.ok(rogueChk.combined.includes('RAIL-FRAGMENT-AUTHORITY'), rogueChk.combined);
+
+  // 3. Fragment inherits root policy's `classify secret: [ui.secretToken]` -> RAIL-SECRET-UI
+  const leakFeat = path.join(featDir, 'leak.rail');
+  fs.writeFileSync(leakFeat, `rail leak (version: v1, host: "mothership/v1") {
+  mount ChatPanel to chat.flow {
+    heading <- ui.secretToken
+    on sent -> sendClicked
+  }
+}
+`);
+  const leakChk = run(BINS.rail, [
+    'check', '--policy', rootPolicy, leakFeat,
+    '--ui', uiManifest,
+    '--machine', path.join(genDir, 'chat.manifest.v1.json'),
+  ]);
+  assert.equal(leakChk.code, 1, leakChk.combined);
+  assert.ok(leakChk.combined.includes('RAIL-SECRET-UI'), leakChk.combined);
+
+  // 4. `rail build --policy` emits per-fragment `<name>.topology.v1.json` and NEVER touches `trust.toml`
+  const fragOut = path.join(modDir, 'frag_out');
+  const modBld = run(BINS.rail, [
+    'build', '--policy', rootPolicy, chatFeat, settingsFeat,
+    '--ui', uiManifest,
+    '--machine', path.join(genDir, 'chat.manifest.v1.json'),
+    '--machine', path.join(genDir, 'settings.manifest.v1.json'),
+    '--out', fragOut,
+  ]);
+  assert.equal(modBld.code, 0, modBld.combined);
+  assert.ok(fs.existsSync(path.join(fragOut, 'chat_mounts.topology.v1.json')), 'missing chat_mounts.topology.v1.json');
+  assert.ok(fs.existsSync(path.join(fragOut, 'settings_mounts.topology.v1.json')), 'missing settings_mounts.topology.v1.json');
+  assert.ok(!fs.existsSync(path.join(fragOut, 'trust.toml')), 'fragment build must NEVER emit trust.toml');
+
+  // 5. Real git repo for `rail diff --summary --git-base HEAD` AND `machine diff --summary --git-base HEAD`
+  assert.equal(run('git', ['init', '-q'], { cwd: modDir }).code, 0);
+  assert.equal(run('git', ['config', 'user.email', 'ci@dotwork.dev'], { cwd: modDir }).code, 0);
+  assert.equal(run('git', ['config', 'user.name', 'CI'], { cwd: modDir }).code, 0);
+  assert.equal(run('git', ['add', 'app.rail', 'machines/chat.machine'], { cwd: modDir }).code, 0);
+  assert.equal(run('git', ['commit', '-q', '-m', 'init'], { cwd: modDir }).code, 0);
+
+  // Rail diff --summary SAFE
+  const rDiffSafe = run(BINS.rail, ['diff', 'app.rail', '--git-base', 'HEAD', '--summary'], { cwd: modDir });
+  assert.equal(rDiffSafe.code, 0, rDiffSafe.combined);
+  assert.ok(rDiffSafe.combined.includes('**Verdict:** SAFE'), rDiffSafe.combined);
+
+  // Rail diff --summary BLOCKED on egress widening
+  fs.writeFileSync(rootPolicy, fs.readFileSync(rootPolicy, 'utf8').replace('"api.example.com"', '"api.example.com", "evil.com"'));
+  const rDiffBad = run(BINS.rail, ['diff', 'app.rail', '--git-base', 'HEAD', '--summary'], { cwd: modDir });
+  assert.equal(rDiffBad.code, 1, rDiffBad.combined);
+  assert.ok(rDiffBad.combined.includes('**Verdict:** BLOCKED'), rDiffBad.combined);
+  assert.ok(rDiffBad.combined.includes('evil.com'), rDiffBad.combined);
+
+  // Machine diff --summary SAFE when adding a state & view
+  const origChat = fs.readFileSync(chatMachFile, 'utf8');
+  fs.writeFileSync(chatMachFile, origChat.replace(
+    'on post.ok -> idle',
+    'on post.ok -> done'
+  ).replace(
+    '      }\n    }\n    property',
+    '      }\n      done { on sendClicked -> idle }\n    }\n    property'
+  ));
+  const mDiffSafe = run(BINS.machine, ['diff', 'machines/chat.machine', '--git-base', 'HEAD', '--summary'], { cwd: modDir });
+  assert.equal(mDiffSafe.code, 0, mDiffSafe.combined);
+  assert.ok(mDiffSafe.combined.includes('**Verdict:** SAFE'), mDiffSafe.combined);
+  assert.ok(mDiffSafe.combined.includes('+states [done]'), mDiffSafe.combined);
+
+  // Machine diff --summary BLOCKED when deleting a `property` or widening `reaches`
+  fs.writeFileSync(chatMachFile, origChat
+    .replace('reaches: [api]', 'reaches: [api, shell]')
+    .replace('property "never send twice concurrently"', '')
+  );
+  const mDiffBad = run(BINS.machine, ['diff', 'machines/chat.machine', '--git-base', 'HEAD', '--summary'], { cwd: modDir });
+  assert.equal(mDiffBad.code, 1, mDiffBad.combined);
+  assert.ok(mDiffBad.combined.includes('**Verdict:** BLOCKED'), mDiffBad.combined);
+  assert.ok(mDiffBad.combined.includes('[REGRESSION:property]'), mDiffBad.combined);
+  assert.ok(mDiffBad.combined.includes('[WIDENING:reaches]'), mDiffBad.combined);
+});
+
 fs.rmSync(tmpDir, { recursive: true, force: true });
 console.log(`\nALL ${passed}/${passed} CROSS-TOOL CONFORMANCE & NEGATIVE-FIXTURE TESTS PASSED!`);
