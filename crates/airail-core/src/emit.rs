@@ -8,7 +8,7 @@
 use crate::ast::*;
 use crate::checker::{Diagnostic, Severity};
 use crate::json::escape_json;
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 /// Deterministic 64-bit FNV-1a hex digest (zero external dependencies).
 pub fn fnv1a64_hex(input: &str) -> String {
@@ -284,6 +284,181 @@ pub fn emit_airlock_trust_toml_with_protected(
     out.push_str(&format!("allow_domains = [{}]\n", dom_list.join(", ")));
     out.push_str("deny_desktop = [\"clipboard\", \"screen_capture\", \"accessibility\"]\n");
     Ok(out)
+}
+
+fn valid_sql_ident(name: &str) -> bool {
+    let mut chars = name.chars();
+    let Some(first) = chars.next() else {
+        return false;
+    };
+    (first.is_ascii_alphabetic() || first == '_')
+        && chars.all(|c| c.is_ascii_alphanumeric() || c == '_')
+}
+
+fn extract_owner_column(attrs: &BTreeMap<String, Value>) -> Option<String> {
+    if let Some(scope) = attrs.get("scope") {
+        match scope {
+            Value::Call { name, args } if name == "owner" || name == "tenant" => {
+                if let Some((_, val)) = args.first()
+                    && let Some(col) = val.as_ident_or_str()
+                {
+                    return Some(col.to_string());
+                }
+            }
+            other => {
+                if let Some(col) = other.as_ident_or_str() {
+                    return Some(col.to_string());
+                }
+            }
+        }
+    }
+    if let Some(part) = attrs.get("partition_by")
+        && let Some(col) = part.as_ident_or_str()
+    {
+        return Some(col.to_string());
+    }
+    None
+}
+
+/// Emit canonical `store_policy.json` matching `airlock_gate::StorePolicy` (schema_version = 1)
+/// directly from `.rail` `cap { store ... }` declarations.
+/// Returns `Ok(None)` when the rail declares no scoped `store` tables.
+pub fn emit_store_policy_json(rail: &RailFile) -> Result<Option<String>, Vec<Diagnostic>> {
+    struct EmittedTable {
+        table: String,
+        owner_column: String,
+        cas_column: Option<String>,
+        allow_delete: bool,
+    }
+
+    let mut tables: BTreeMap<String, EmittedTable> = BTreeMap::new();
+    let mut diags: Vec<Diagnostic> = Vec::new();
+
+    for cap in &rail.caps {
+        let CapItem::Resource {
+            kind,
+            name,
+            attrs,
+            span,
+        } = cap
+        else {
+            continue;
+        };
+        if kind != "store" {
+            continue;
+        }
+        let table = attrs
+            .get("table")
+            .and_then(Value::as_ident_or_str)
+            .or(name.as_deref())
+            .unwrap_or("default")
+            .to_string();
+        if !valid_sql_ident(&table) {
+            diags.push(Diagnostic::err_id(
+                "RAIL-STORE-IDENT",
+                span.line,
+                &table,
+                None,
+                format!("store:{table}:invalid_table_ident"),
+                format!("store table `{table}` must be a valid SQL identifier `[A-Za-z_][A-Za-z0-9_]*`"),
+            ));
+            continue;
+        }
+        let Some(owner_column) = extract_owner_column(attrs) else {
+            if attrs.contains_key("write") {
+                continue;
+            }
+            if rail.mode == RailMode::Closed {
+                diags.push(Diagnostic::err_id(
+                    "RAIL-STORE-OWNER",
+                    span.line,
+                    &table,
+                    None,
+                    format!("store:{table}:missing_owner_column"),
+                    format!("store table `{table}` must declare `scope: owner(<col>)` or `partition_by: <col>` to emit Airlock StorePolicy"),
+                ));
+            }
+            continue;
+        };
+        if !valid_sql_ident(&owner_column) {
+            diags.push(Diagnostic::err_id(
+                "RAIL-STORE-IDENT",
+                span.line,
+                &table,
+                Some(owner_column.clone()),
+                format!("store:{table}:invalid_owner_ident"),
+                format!("store owner column `{owner_column}` must be a valid SQL identifier"),
+            ));
+            continue;
+        }
+        let cas_column = attrs
+            .get("cas")
+            .and_then(Value::as_ident_or_str)
+            .map(ToString::to_string);
+        if let Some(cas) = &cas_column
+            && !valid_sql_ident(cas)
+        {
+            diags.push(Diagnostic::err_id(
+                "RAIL-STORE-IDENT",
+                span.line,
+                &table,
+                Some(cas.to_string()),
+                format!("store:{table}:invalid_cas_ident"),
+                format!("store CAS column `{cas}` must be a valid SQL identifier"),
+            ));
+            continue;
+        }
+        let allow_delete = attrs.get("allow_delete") == Some(&Value::Bool(true));
+        if tables.contains_key(&table) {
+            diags.push(Diagnostic::err_id(
+                "RAIL-STORE-DUPLICATE",
+                span.line,
+                &table,
+                None,
+                format!("store:{table}:duplicate"),
+                format!("duplicate `store` capability targeting table `{table}`; declare each table once"),
+            ));
+            continue;
+        }
+        tables.insert(
+            table.clone(),
+            EmittedTable {
+                table,
+                owner_column,
+                cas_column,
+                allow_delete,
+            },
+        );
+    }
+
+    if !diags.is_empty() {
+        return Err(diags);
+    }
+    if tables.is_empty() {
+        return Ok(None);
+    }
+
+    let mut out = String::from("{\n  \"schema_version\": 1,\n  \"tables\": {\n");
+    for (idx, (_, t)) in tables.iter().enumerate() {
+        if idx > 0 {
+            out.push_str(",\n");
+        }
+        out.push_str(&format!(
+            "    {}: {{\n      \"table\": {},\n      \"owner_column\": {}",
+            escape_json(&t.table),
+            escape_json(&t.table),
+            escape_json(&t.owner_column),
+        ));
+        if let Some(cas) = &t.cas_column {
+            out.push_str(&format!(",\n      \"cas_column\": {}", escape_json(cas)));
+        }
+        out.push_str(&format!(
+            ",\n      \"allow_delete\": {}\n    }}",
+            if t.allow_delete { "true" } else { "false" }
+        ));
+    }
+    out.push_str("\n  }\n}\n");
+    Ok(Some(out))
 }
 
 /// Emit the canonical, target-agnostic `topology.v1.json` binding plan.

@@ -181,6 +181,7 @@ rail bad_app (version: v1, host: "mothership/v1", mode: closed) {
         machine_manifests: vec![mach],
         host_schema: Some(host),
         workspace_evidence: Some(ws),
+        ..Default::default()
     };
     let report = checker::check_rail(&rail, &ctx);
     assert_eq!(report.outcome, checker::CheckOutcome::Fail);
@@ -533,6 +534,7 @@ rail studio_mini (version: v1, host: "mothership/v1", mode: closed) {
         machine_manifests: vec![mach.clone()],
         host_schema: Some(host.clone()),
         workspace_evidence: None,
+        ..Default::default()
     };
     let report = checker::check_rail(&rail, &ctx);
     assert_eq!(report.outcome, checker::CheckOutcome::Pass, "{:?}", report.diagnostics);
@@ -642,6 +644,7 @@ fn encapsulated_signals_and_payload_typechecking() {
         machine_manifests: vec![mach],
         host_schema: Some(host),
         workspace_evidence: None,
+        ..Default::default()
     };
 
     // Valid encapsulated 1-segment signals pass closed-mode check and emit encapsulated: true
@@ -730,6 +733,7 @@ rail polyglot_mothership (version: v1, host: "mothership/v1", mode: closed) {
         machine_manifests: vec![],
         host_schema: Some(host.clone()),
         workspace_evidence: Some(merged.clone()),
+        ..Default::default()
     };
     let report = checker::check_rail(&rail, &ctx);
     assert_eq!(report.outcome, checker::CheckOutcome::Pass, "{:?}", report.diagnostics);
@@ -801,6 +805,7 @@ fn multi_context_mount_validates_qualified_views_facts_and_payloads() {
         machine_manifests: vec![chat_mach, composer_mach],
         host_schema: Some(host),
         workspace_evidence: None,
+        ..Default::default()
     };
 
     let good_src = r#"
@@ -929,6 +934,7 @@ fn modular_mount_fragment_inherits_root_policy_and_blocks_authority() {
         machine_manifests: vec![mach],
         host_schema: Some(host),
         workspace_evidence: None,
+        ..Default::default()
     };
 
     let root_policy = parser::parse_rail(r#"
@@ -1115,6 +1121,7 @@ fn named_and_literal_fact_args_typecheck_and_emit_typed_topology() {
         machine_manifests: vec![mach],
         host_schema: None,
         workspace_evidence: None,
+        ..Default::default()
     };
 
     let good_src = r#"
@@ -1267,4 +1274,281 @@ rail svc (version: v1, host: "omono/v1", mode: closed) {
         !rep.diagnostics.iter().any(|d| d.subject.as_deref() == Some("server")),
         "server declared model/network/clock and should pass: {:?}", rep.diagnostics
     );
+}
+
+#[test]
+fn wave3_emits_airlock_store_policy_json_and_rejects_bad_sql_idents() {
+    let src = r#"
+rail bank (version: v1, host: "bank/v1", mode: closed) {
+  cap {
+    store transfers (table: transfers, scope: owner(user_id), cas: rev, allow_delete: false)
+  }
+}
+"#;
+    let rail = parser::parse_rail(src).unwrap();
+    let emitted = emit::emit_store_policy_json(&rail).unwrap().expect("store policy");
+    let j = json::parse_json(&emitted).unwrap();
+    assert_eq!(j.get("schema_version").and_then(json::Json::as_i64), Some(1));
+    let t = j.get("tables").unwrap().get("transfers").unwrap();
+    assert_eq!(t.get("owner_column").and_then(json::Json::as_str), Some("user_id"));
+    assert_eq!(t.get("cas_column").and_then(json::Json::as_str), Some("rev"));
+    assert_eq!(t.get("allow_delete").and_then(json::Json::as_bool), Some(false));
+
+    // Invalid SQL identifier fails closed
+    let bad_src = r#"
+rail bank_bad (version: v1, host: "bank/v1", mode: closed) {
+  cap {
+    store bad (table: "transfers; DROP TABLE x", scope: owner(user_id))
+  }
+}
+"#;
+    let bad_rail = parser::parse_rail(bad_src).unwrap();
+    let errs = emit::emit_store_policy_json(&bad_rail).unwrap_err();
+    assert!(errs.iter().any(|d| d.code == "RAIL-STORE-IDENT"));
+
+    // Duplicate table declarations fail closed (no silent policy overwrite)
+    let dup_src = r#"
+rail bank_dup (version: v1, host: "bank/v1", mode: closed) {
+  cap {
+    store s1 (table: transfers, scope: owner(user_id), allow_delete: false)
+    store s2 (table: transfers, scope: owner(user_id), allow_delete: true)
+  }
+}
+"#;
+    let dup_rail = parser::parse_rail(dup_src).unwrap();
+    let dup_errs = emit::emit_store_policy_json(&dup_rail).unwrap_err();
+    assert!(dup_errs.iter().any(|d| d.code == "RAIL-STORE-DUPLICATE"));
+}
+
+#[test]
+fn wave3_closed_mode_rejects_stale_manifest_provenance_sha256() {
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    let dir = std::env::temp_dir().join(format!("airail-prov-{nanos}"));
+    std::fs::create_dir_all(&dir).unwrap();
+    let src_file = dir.join("chat.machine");
+    std::fs::write(&src_file, b"context chat {}").unwrap();
+    let good_sha = airail_core::sha256::sha256_hex(b"context chat {}");
+
+    let rail = parser::parse_rail(r#"rail app (version: v1, host: "h/v1", mode: closed) {}"#).unwrap();
+    let mach_fresh = json::parse_json(&format!(
+        r#"{{
+            "schema": "machine.manifest.v1",
+            "context": "chat",
+            "provenance": {{ "inputs": [{{ "path": "chat.machine", "sha256": "sha256:{good_sha}" }}] }}
+        }}"#
+    ))
+    .unwrap();
+    let rep_ok = checker::check_rail(
+        &rail,
+        &checker::CheckContext {
+            machine_manifests: vec![mach_fresh.clone()],
+            provenance_base_dir: Some(dir.clone()),
+            ..Default::default()
+        },
+    );
+    assert_eq!(rep_ok.outcome, checker::CheckOutcome::Pass, "{:?}", rep_ok.diagnostics);
+
+    // Mutate source file on disk without regenerating manifest -> INCOMPLETE (exit 3)!
+    std::fs::write(&src_file, b"context chat { /* tampered */ }").unwrap();
+    let rep_stale = checker::check_rail(
+        &rail,
+        &checker::CheckContext {
+            machine_manifests: vec![mach_fresh],
+            provenance_base_dir: Some(dir.clone()),
+            ..Default::default()
+        },
+    );
+    assert_eq!(rep_stale.outcome, checker::CheckOutcome::Incomplete);
+    assert!(rep_stale.diagnostics.iter().any(|d| d.code == "RAIL-PROVENANCE-STALE"));
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn wave3_binding_evidence_blocks_classified_secrets_taint_sinks_and_privileged_wildcards() {
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    let dir = std::env::temp_dir().join(format!("airail-binding-v1-{nanos}"));
+    std::fs::create_dir_all(&dir).unwrap();
+    let pcm_file = dir.join("SettingsPanel.pcm");
+    std::fs::write(&pcm_file, b"mount SettingsPanel to settings.flow {}").unwrap();
+    let pcm_sha = airail_core::sha256::sha256_hex(b"mount SettingsPanel to settings.flow {}");
+
+    let rail = parser::parse_rail(
+        r#"
+rail app (version: v1, host: "h/v1", mode: closed) {
+  cap {
+    taint untrusted: [planner.rawMarkdown]
+    classify secret: [vault.apiKey]
+  }
+}
+"#,
+    )
+    .unwrap();
+
+    // 1. Complete, clean golden `.pcm` representative fixture PASSES in closed mode!
+    let clean_binding = json::parse_json(&format!(
+        r#"{{
+            "schema": "binding.evidence.v1",
+            "producer": "paperclip-mount",
+            "component": "SettingsPanel",
+            "target": "react",
+            "complete": true,
+            "provenance": {{
+                "inputs": [{{ "path": "SettingsPanel.pcm", "sha256": "sha256:{pcm_sha}" }}]
+            }},
+            "edges": [
+                {{
+                    "from": "settings.ui.displayName",
+                    "to": "SettingsPanel.title",
+                    "kind": "prop",
+                    "transforms": ["trimLabel"],
+                    "extern_adapter": "@fourthplaces/prism-ui/Text",
+                    "wildcard": true,
+                    "wildcard_pattern": "bind ui.*",
+                    "privileged": false
+                }}
+            ]
+        }}"#
+    ))
+    .unwrap();
+    let rep_clean = checker::check_rail(
+        &rail,
+        &checker::CheckContext {
+            binding_evidences: vec![clean_binding],
+            provenance_base_dir: Some(dir.clone()),
+            ..Default::default()
+        },
+    );
+    assert_eq!(rep_clean.outcome, checker::CheckOutcome::Pass, "{:?}", rep_clean.diagnostics);
+
+    // 2. Missing `complete: true`, missing `component`, empty `provenance.inputs` object,
+    //    or malformed `transforms` MUST return INCOMPLETE (never PASS)!
+    let incomplete_binding = json::parse_json(
+        r#"{
+            "schema": "binding.evidence.v1",
+            "component": "SettingsPanel",
+            "edges": []
+        }"#,
+    )
+    .unwrap();
+    let rep_inc = checker::check_rail(
+        &rail,
+        &checker::CheckContext {
+            binding_evidences: vec![incomplete_binding],
+            ..Default::default()
+        },
+    );
+    assert_eq!(rep_inc.outcome, checker::CheckOutcome::Incomplete);
+    assert!(rep_inc.diagnostics.iter().any(|d| d.code == "RAIL-BINDING-INCOMPLETE"));
+
+    let missing_component = json::parse_json(&format!(
+        r#"{{
+            "schema": "binding.evidence.v1",
+            "complete": true,
+            "provenance": {{ "inputs": [{{ "path": "SettingsPanel.pcm", "sha256": "sha256:{pcm_sha}" }}] }},
+            "edges": []
+        }}"#
+    ))
+    .unwrap();
+    assert_eq!(
+        checker::check_rail(
+            &rail,
+            &checker::CheckContext {
+                binding_evidences: vec![missing_component],
+                provenance_base_dir: Some(dir.clone()),
+                ..Default::default()
+            }
+        )
+        .outcome,
+        checker::CheckOutcome::Incomplete
+    );
+
+    let empty_prov_entry = json::parse_json(
+        r#"{
+            "schema": "binding.evidence.v1",
+            "component": "SettingsPanel",
+            "complete": true,
+            "provenance": { "inputs": [{}] },
+            "edges": []
+        }"#,
+    )
+    .unwrap();
+    assert_eq!(
+        checker::check_rail(
+            &rail,
+            &checker::CheckContext {
+                binding_evidences: vec![empty_prov_entry],
+                provenance_base_dir: Some(dir.clone()),
+                ..Default::default()
+            }
+        )
+        .outcome,
+        checker::CheckOutcome::Incomplete
+    );
+
+    let numeric_transforms = json::parse_json(&format!(
+        r#"{{
+            "schema": "binding.evidence.v1",
+            "component": "SettingsPanel",
+            "complete": true,
+            "provenance": {{ "inputs": [{{ "path": "SettingsPanel.pcm", "sha256": "sha256:{pcm_sha}" }}] }},
+            "edges": [{{ "from": "a", "to": "b", "transforms": [123] }}]
+        }}"#
+    ))
+    .unwrap();
+    assert_eq!(
+        checker::check_rail(
+            &rail,
+            &checker::CheckContext {
+                binding_evidences: vec![numeric_transforms],
+                provenance_base_dir: Some(dir.clone()),
+                ..Default::default()
+            }
+        )
+        .outcome,
+        checker::CheckOutcome::Incomplete
+    );
+
+    // 3. Classified secret, untrusted taint sinks (`raw_html`, `url_href`), and privileged wildcard FAIL loudly!
+    let bad_binding = json::parse_json(&format!(
+        r#"{{
+            "schema": "binding.evidence.v1",
+            "producer": "paperclip-mount",
+            "component": "SettingsPanel",
+            "complete": true,
+            "provenance": {{
+                "inputs": [{{ "path": "SettingsPanel.pcm", "sha256": "sha256:{pcm_sha}" }}]
+            }},
+            "edges": [
+                {{ "from": "vault.apiKey", "to": "SettingsPanel.tokenLabel", "wildcard": false, "privileged": false }},
+                {{ "from": "planner.rawMarkdown", "to": "SettingsPanel.previewHtml", "wildcard": false, "privileged": false, "sink": "raw_html" }},
+                {{ "from": "planner.rawMarkdown", "to": "SettingsPanel.docLink", "wildcard": false, "privileged": false, "sink": "url_href" }},
+                {{ "from": "onDeleteClick", "to": "account.deleteAll", "wildcard": true, "wildcard_pattern": "on * -> *", "privileged": true }}
+            ]
+        }}"#
+    ))
+    .unwrap();
+    let rep = checker::check_rail(
+        &rail,
+        &checker::CheckContext {
+            binding_evidences: vec![bad_binding],
+            provenance_base_dir: Some(dir.clone()),
+            ..Default::default()
+        },
+    );
+    assert_eq!(rep.outcome, checker::CheckOutcome::Fail);
+    assert!(rep.diagnostics.iter().any(|d| d.code == "RAIL-SECRET-UI"));
+    assert_eq!(
+        rep.diagnostics.iter().filter(|d| d.code == "RAIL-TAINT-UI-SINK").count(),
+        2
+    );
+    assert!(rep.diagnostics.iter().any(|d| d.code == "RAIL-WILDCARD-PRIVILEGED"));
+
+    let _ = std::fs::remove_dir_all(&dir);
 }

@@ -12,5 +12,6 @@ pub mod json;
 pub mod laws;
 pub mod lexer;
 pub mod parser;
+pub mod sha256;
 pub mod view;
 pub mod workspace;

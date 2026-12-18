@@ -445,6 +445,30 @@ fn parse_check_args(args: &[String], cmd_name: &str) -> ParsedCheckArgs {
                 ctx.machine_manifests.push(j);
                 i += 2;
             }
+            "--binding" => {
+                let p = args.get(i + 1).unwrap_or_else(|| {
+                    eprintln!("rail {cmd_name}: --binding requires a path");
+                    process::exit(2);
+                });
+                let raw = fs::read_to_string(p).unwrap_or_else(|e| {
+                    eprintln!("rail {cmd_name}: failed to read binding evidence '{p}': {e}");
+                    process::exit(1);
+                });
+                let j = json::parse_json(&raw).unwrap_or_else(|e| {
+                    eprintln!("rail {cmd_name}: invalid JSON in '{p}': {e}");
+                    process::exit(1);
+                });
+                ctx.binding_evidences.push(j);
+                i += 2;
+            }
+            "--provenance-root" => {
+                let p = args.get(i + 1).unwrap_or_else(|| {
+                    eprintln!("rail {cmd_name}: --provenance-root requires a directory");
+                    process::exit(2);
+                });
+                ctx.provenance_base_dir = Some(PathBuf::from(p));
+                i += 2;
+            }
             "--host-schema" => {
                 let p = args.get(i + 1).unwrap_or_else(|| {
                     eprintln!("rail {cmd_name}: --host-schema requires a path");
@@ -798,18 +822,69 @@ fn cmd_build(args: &[String]) {
         }
     };
     let topo_json = emit::emit_topology_json(&rail, &src);
+    let store_policy_json = match emit::emit_store_policy_json(&rail) {
+        Ok(s) => s,
+        Err(diags) => {
+            for d in &diags {
+                eprintln!("{d}");
+            }
+            process::exit(1);
+        }
+    };
 
     fs::create_dir_all(&out_dir).unwrap_or_else(|e| {
         eprintln!("rail build: failed to create '{}': {e}", out_dir.display());
         process::exit(1);
     });
-    fs::write(out_dir.join("trust.toml"), trust_toml).unwrap();
-    fs::write(out_dir.join("topology.v1.json"), topo_json).unwrap();
-    println!(
-        "rail build: wrote canonical trust.toml & topology.v1.json for '{}' to '{}'",
-        rail.name,
-        out_dir.display()
-    );
+    let write_atomic = |dest: &Path, content: &str| {
+        let tmp = dest.with_extension(format!("tmp.{}", process::id()));
+        let mut f = fs::File::create(&tmp).unwrap_or_else(|e| {
+            eprintln!("rail build: failed to create temp '{}': {e}", tmp.display());
+            process::exit(1);
+        });
+        if let Err(e) = std::io::Write::write_all(&mut f, content.as_bytes())
+            .and_then(|_| f.sync_all())
+        {
+            let _ = fs::remove_file(&tmp);
+            eprintln!("rail build: failed to write '{}': {e}", dest.display());
+            process::exit(1);
+        }
+        if let Err(e) = fs::rename(&tmp, dest) {
+            let _ = fs::remove_file(&tmp);
+            eprintln!("rail build: failed to commit '{}': {e}", dest.display());
+            process::exit(1);
+        }
+    };
+    write_atomic(&out_dir.join("trust.toml"), &trust_toml);
+    write_atomic(&out_dir.join("topology.v1.json"), &topo_json);
+    let store_policy_path = out_dir.join("store_policy.json");
+    if let Some(store_json) = store_policy_json {
+        write_atomic(&store_policy_path, &store_json);
+        println!(
+            "rail build: wrote canonical trust.toml, store_policy.json & topology.v1.json for '{}' to '{}'",
+            rail.name,
+            out_dir.display()
+        );
+    } else {
+        // Remove any stale store_policy.json from an earlier build; fail loudly on I/O errors
+        // (ignoring only NotFound) so stale policy files can never survive silently.
+        match fs::remove_file(&store_policy_path) {
+            Ok(()) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => {
+                eprintln!(
+                    "rail build: failed to remove stale '{}': {e}",
+                    store_policy_path.display()
+                );
+                process::exit(1);
+            }
+        }
+        println!(
+            "rail build: wrote canonical trust.toml & topology.v1.json for '{}' to '{}'",
+            rail.name,
+            out_dir.display()
+        );
+    }
 }
 
 fn cmd_diff(args: &[String]) {

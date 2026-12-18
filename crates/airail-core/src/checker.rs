@@ -9,6 +9,7 @@ use crate::ast::*;
 use crate::emit;
 use crate::json::Json;
 use std::collections::{BTreeMap, BTreeSet};
+use std::path::PathBuf;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Severity {
@@ -120,8 +121,12 @@ impl std::fmt::Display for Diagnostic {
 pub struct CheckContext {
     pub ui_manifests: Vec<Json>,
     pub machine_manifests: Vec<Json>,
+    pub binding_evidences: Vec<Json>,
     pub host_schema: Option<Json>,
     pub workspace_evidence: Option<Json>,
+    /// Optional base directory for resolving relative `provenance.inputs[].path` entries
+    /// during live freshness checks in closed mode. Defaults to current working directory when `None`.
+    pub provenance_base_dir: Option<PathBuf>,
 }
 
 #[derive(Debug, Clone)]
@@ -142,6 +147,7 @@ impl CheckReport {
 pub fn check_rail(rail: &RailFile, ctx: &CheckContext) -> CheckReport {
     let mut diags = Vec::new();
     check_manifest_schemas(rail, ctx, &mut diags);
+    check_provenance_freshness(rail, ctx, &mut diags);
     check_completeness(rail, ctx, &mut diags);
     check_layers_and_organs(rail, &mut diags);
     check_caps_and_security(rail, ctx, &mut diags);
@@ -150,6 +156,9 @@ pub fn check_rail(rail: &RailFile, ctx: &CheckContext) -> CheckReport {
     crate::laws::check_always_and_forbid_laws(rail, &mut diags);
     if let Err(policy_diags) = emit::emit_airlock_trust_toml(rail, "") {
         diags.extend(policy_diags);
+    }
+    if let Err(store_diags) = emit::emit_store_policy_json(rail) {
+        diags.extend(store_diags);
     }
     if let Some(ev) = &ctx.workspace_evidence {
         diags.extend(crate::workspace::check_workspace_evidence_with_host(
@@ -363,6 +372,18 @@ fn check_manifest_schemas(rail: &RailFile, ctx: &CheckContext, diags: &mut Vec<D
             ));
         }
     }
+    for (idx, b) in ctx.binding_evidences.iter().enumerate() {
+        if b.get("schema").and_then(Json::as_str) != Some("binding.evidence.v1") {
+            diags.push(Diagnostic::err_id(
+                "RAIL-MANIFEST-SCHEMA",
+                rail.span.line,
+                format!("binding_evidence[{idx}]"),
+                Some("binding.evidence.v1".into()),
+                format!("binding_evidence[{idx}].schema"),
+                format!("binding evidence #{idx} is missing or has unsupported `schema` (expected \"binding.evidence.v1\")"),
+            ));
+        }
+    }
     if let Some(ev) = &ctx.workspace_evidence
         && ev.get("schema").and_then(Json::as_str) != Some("workspace.evidence.v1") {
             diags.push(Diagnostic::err_id(
@@ -378,6 +399,107 @@ fn check_manifest_schemas(rail: &RailFile, ctx: &CheckContext, diags: &mut Vec<D
 
 /// Completeness check: in `mode: closed` (or `ratchet`), missing required evidence produces
 /// `INCOMPLETE` rather than silently returning `PASS`.
+fn check_provenance_freshness(rail: &RailFile, ctx: &CheckContext, diags: &mut Vec<Diagnostic>) {
+    if rail.mode != RailMode::Closed {
+        return;
+    }
+    let manifests: Vec<(&str, &Json)> = ctx
+        .ui_manifests
+        .iter()
+        .map(|m| ("ui.manifest.v1", m))
+        .chain(ctx.machine_manifests.iter().map(|m| ("machine.manifest.v1", m)))
+        .chain(ctx.binding_evidences.iter().map(|m| ("binding.evidence.v1", m)))
+        .chain(ctx.workspace_evidence.iter().map(|m| ("workspace.evidence.v1", m)))
+        .collect();
+
+    for (kind, manifest) in manifests {
+        let Some(inputs) = manifest
+            .get("provenance")
+            .and_then(|p| p.get("inputs"))
+            .and_then(Json::as_arr)
+        else {
+            continue;
+        };
+        for (inp_idx, inp) in inputs.iter().enumerate() {
+            let Some(path_str) = inp
+                .get("path")
+                .and_then(Json::as_str)
+                .filter(|s| !s.trim().is_empty())
+            else {
+                diags.push(Diagnostic::incomplete(
+                    "RAIL-PROVENANCE-STALE",
+                    rail.span.line,
+                    format!("provenance:{kind}:input[{inp_idx}]"),
+                    format!("{kind} provenance.inputs[{inp_idx}] is missing a non-empty `path` string"),
+                ));
+                continue;
+            };
+            let Some(expected_raw) = inp.get("sha256").and_then(Json::as_str) else {
+                diags.push(Diagnostic::incomplete(
+                    "RAIL-PROVENANCE-STALE",
+                    rail.span.line,
+                    format!("provenance:{kind}:{path_str}"),
+                    format!("{kind} provenance input '{path_str}' is missing `sha256` digest"),
+                ));
+                continue;
+            };
+            let expected = expected_raw
+                .strip_prefix("sha256:")
+                .unwrap_or(expected_raw)
+                .to_ascii_lowercase();
+            let candidate = PathBuf::from(path_str);
+            if ctx.provenance_base_dir.is_some()
+                && candidate
+                    .components()
+                    .any(|c| matches!(c, std::path::Component::ParentDir))
+            {
+                diags.push(Diagnostic::incomplete(
+                    "RAIL-PROVENANCE-STALE",
+                    rail.span.line,
+                    format!("provenance:{kind}:{path_str}"),
+                    format!(
+                        "UNSAFE PROVENANCE PATH ({kind}): '{path_str}' contains '..' outside provenance root"
+                    ),
+                ));
+                continue;
+            }
+            let resolved = if candidate.is_absolute() {
+                candidate
+            } else if let Some(base) = &ctx.provenance_base_dir {
+                base.join(candidate)
+            } else {
+                candidate
+            };
+            match std::fs::read(&resolved) {
+                Ok(bytes) => {
+                    let live = crate::sha256::sha256_hex(&bytes);
+                    if live != expected {
+                        diags.push(Diagnostic::incomplete(
+                            "RAIL-PROVENANCE-STALE",
+                            rail.span.line,
+                            format!("provenance:{kind}:{path_str}"),
+                            format!(
+                                "STALE MANIFEST ({kind}): '{path_str}' changed on disk (manifest={expected}, live={live}); regenerate manifests before closed check"
+                            ),
+                        ));
+                    }
+                }
+                Err(e) => {
+                    diags.push(Diagnostic::incomplete(
+                        "RAIL-PROVENANCE-STALE",
+                        rail.span.line,
+                        format!("provenance:{kind}:{path_str}"),
+                        format!(
+                            "MISSING PROVENANCE SOURCE ({kind}): cannot read '{}' to verify freshness ({e})",
+                            resolved.display()
+                        ),
+                    ));
+                }
+            }
+        }
+    }
+}
+
 fn check_completeness(rail: &RailFile, ctx: &CheckContext, diags: &mut Vec<Diagnostic>) {
     if rail.mode == RailMode::Advisory {
         return;
@@ -678,6 +800,157 @@ fn check_caps_and_security(rail: &RailFile, ctx: &CheckContext, diags: &mut Vec<
                         Some(sec.clone()),
                         format!("mount:{}:secret:{sec}", m.component),
                         format!("classified secret '{sec}' cannot be mounted to binding '{from}'"),
+                    ));
+                }
+            }
+        }
+    }
+
+    // Also enforce classified secret, taint sink, completeness, and wildcard-privileged rules
+    // across decoupled `binding.evidence.v1` emitted by external UI mount compilers (e.g., `paperclip-mount`).
+    for (binding_idx, binding) in ctx.binding_evidences.iter().enumerate() {
+        let component_opt = binding
+            .get("component")
+            .and_then(Json::as_str)
+            .filter(|s| !s.trim().is_empty());
+        let component = component_opt.unwrap_or("binding");
+        if rail.mode == RailMode::Closed && component_opt.is_none() {
+            diags.push(Diagnostic::incomplete(
+                "RAIL-BINDING-INCOMPLETE",
+                rail.span.line,
+                format!("binding[{binding_idx}]:missing_component"),
+                format!(
+                    "binding.evidence.v1 #{binding_idx} is missing a non-empty `component` string required in closed mode"
+                ),
+            ));
+        }
+        if rail.mode == RailMode::Closed {
+            if binding.get("complete").and_then(Json::as_bool) != Some(true) {
+                diags.push(Diagnostic::incomplete(
+                    "RAIL-BINDING-INCOMPLETE",
+                    rail.span.line,
+                    format!("binding:{component}:incomplete"),
+                    format!(
+                        "binding.evidence.v1 for '{component}' must explicitly declare `complete: true` in closed mode"
+                    ),
+                ));
+            }
+            let has_provenance = binding
+                .get("provenance")
+                .and_then(|p| p.get("inputs"))
+                .and_then(Json::as_arr)
+                .map(|arr| !arr.is_empty())
+                .unwrap_or(false);
+            if !has_provenance {
+                diags.push(Diagnostic::incomplete(
+                    "RAIL-BINDING-INCOMPLETE",
+                    rail.span.line,
+                    format!("binding:{component}:missing_provenance"),
+                    format!(
+                        "binding.evidence.v1 for '{component}' is missing non-empty `provenance.inputs` required in closed mode"
+                    ),
+                ));
+            }
+        }
+        let Some(edges) = binding.get("edges").and_then(Json::as_arr) else {
+            if rail.mode == RailMode::Closed {
+                diags.push(Diagnostic::incomplete(
+                    "RAIL-BINDING-INCOMPLETE",
+                    rail.span.line,
+                    format!("binding:{component}:missing_edges"),
+                    format!("binding.evidence.v1 for '{component}' is missing `edges` array"),
+                ));
+            }
+            continue;
+        };
+        for (edge_idx, edge) in edges.iter().enumerate() {
+            let from = edge.get("from").and_then(Json::as_str).unwrap_or("");
+            let to = edge.get("to").and_then(Json::as_str).unwrap_or("");
+            if rail.mode == RailMode::Closed && (from.trim().is_empty() || to.trim().is_empty()) {
+                diags.push(Diagnostic::incomplete(
+                    "RAIL-BINDING-INCOMPLETE",
+                    rail.span.line,
+                    format!("binding:{component}:edge[{edge_idx}]:missing_endpoints"),
+                    format!(
+                        "binding.evidence.v1 edge #{edge_idx} for '{component}' must declare non-empty `from` and `to` strings"
+                    ),
+                ));
+                continue;
+            }
+            if rail.mode == RailMode::Closed
+                && let Some(transforms_val) = edge.get("transforms")
+            {
+                let valid_transforms = transforms_val
+                    .as_arr()
+                    .map(|arr| {
+                        arr.iter()
+                            .all(|item| item.as_str().map(|s| !s.trim().is_empty()).unwrap_or(false))
+                    })
+                    .unwrap_or(false);
+                if !valid_transforms {
+                    diags.push(Diagnostic::incomplete(
+                        "RAIL-BINDING-INCOMPLETE",
+                        rail.span.line,
+                        format!("binding:{component}:edge[{edge_idx}]:invalid_transforms"),
+                        format!(
+                            "binding.evidence.v1 edge #{edge_idx} for '{component}' has invalid `transforms` (expected array of non-empty strings)"
+                        ),
+                    ));
+                }
+            }
+            let is_wildcard = edge.get("wildcard").and_then(Json::as_bool).unwrap_or(false);
+            let is_privileged = edge.get("privileged").and_then(Json::as_bool).unwrap_or(false);
+            let is_declassified = edge.get("declassified").and_then(Json::as_bool).unwrap_or(false);
+            let sink = edge.get("sink").and_then(Json::as_str).unwrap_or("");
+            if is_wildcard && is_privileged {
+                diags.push(Diagnostic::err_id(
+                    "RAIL-WILDCARD-PRIVILEGED",
+                    rail.span.line,
+                    component,
+                    Some(to.to_string()),
+                    format!("binding:{component}:wildcard_privileged:{from}->{to}"),
+                    format!(
+                        "wildcard binding '{from} -> {to}' cannot target privileged command '{to}'; bind privileged commands explicitly"
+                    ),
+                ));
+            }
+            if !is_declassified
+                && matches!(
+                    sink,
+                    "raw_html" | "inner_html" | "unsafe_html" | "eval" | "url_href" | "log" | "error" | "telemetry"
+                )
+            {
+                let from_untrusted = untrusted_paths.iter().any(|u| {
+                    let u_leaf = u.rsplit('.').next().unwrap_or(u);
+                    let f_leaf = from.rsplit('.').next().unwrap_or(from);
+                    !from.is_empty() && (from == u || f_leaf == u_leaf)
+                });
+                if from_untrusted {
+                    diags.push(Diagnostic::err_id(
+                        "RAIL-TAINT-UI-SINK",
+                        rail.span.line,
+                        component,
+                        Some(to.to_string()),
+                        format!("binding:{component}:taint_sink:{from}->{to}"),
+                        format!(
+                            "untrusted tainted source '{from}' cannot flow into dangerous sink '{to}' (sink={sink})"
+                        ),
+                    ));
+                }
+            }
+            for sec in &secret_paths {
+                let sec_leaf = sec.rsplit('.').next().unwrap_or(sec);
+                let from_leaf = from.rsplit('.').next().unwrap_or(from);
+                if !from.is_empty() && (from == sec || from_leaf == sec_leaf) {
+                    diags.push(Diagnostic::err_id(
+                        "RAIL-SECRET-UI",
+                        rail.span.line,
+                        component,
+                        Some(sec.clone()),
+                        format!("binding:{component}:secret:{sec}->{to}"),
+                        format!(
+                            "classified secret '{sec}' cannot flow from '{from}' into UI sink '{to}'"
+                        ),
                     ));
                 }
             }
