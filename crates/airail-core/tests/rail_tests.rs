@@ -2202,3 +2202,299 @@ fn airail_isolates_documents_validates_endpoints_and_requires_closed_mode_inputs
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn wave4_expected_pcm_multi_mount_siblings_and_output_provenance_close_tamper_gaps() {
+    let dir = std::env::temp_dir().join(format!("airail-wave4-hardening-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+
+    let pcm_a_bytes = b"mount FormA <- app {}\nmount BannerA <- app {}\n";
+    let pcm_b_bytes = b"mount FormB <- app {}\n";
+    let mount_a_bytes = b"// emitted mount A\nexport function FormAMount() {}\n";
+    let mount_b_bytes = b"// emitted mount B\nexport function FormBMount() {}\n";
+    std::fs::write(dir.join("a.pcm"), pcm_a_bytes).unwrap();
+    std::fs::write(dir.join("b.pcm"), pcm_b_bytes).unwrap();
+    std::fs::write(dir.join("a.mount.tsx"), mount_a_bytes).unwrap();
+    std::fs::write(dir.join("b.mount.tsx"), mount_b_bytes).unwrap();
+
+    let sha_a = airail_core::sha256::sha256_hex(pcm_a_bytes);
+    let sha_b = airail_core::sha256::sha256_hex(pcm_b_bytes);
+    let sha_ma = airail_core::sha256::sha256_hex(mount_a_bytes);
+    let sha_mb = airail_core::sha256::sha256_hex(mount_b_bytes);
+
+    let rail = parser::parse_rail(r#"
+rail policy_only (version: v1, mode: closed) {
+  layers [ui]
+}
+"#).unwrap();
+    let ui = json::parse_json(r#"{
+        "schema": "ui.manifest.v1",
+        "components": {
+            "FormA":   { "ports": { "submit":  { "kind": "signal", "required": true } } },
+            "BannerA": { "ports": { "dismiss": { "kind": "signal", "required": true } } },
+            "FormB":   { "ports": { "save":    { "kind": "signal", "required": true } } }
+        }
+    }"#).unwrap();
+    let mach = json::parse_json(r#"{
+        "schema": "machine.manifest.v1",
+        "context": "app",
+        "machines": { "flow": { "states": ["ready"] } },
+        "in_facts": [
+            { "name": "doSubmit", "fields": {} },
+            { "name": "doDismiss", "fields": {} },
+            { "name": "doSave", "fields": {} }
+        ],
+        "views": {}
+    }"#).unwrap();
+
+    let ev_form_a = json::parse_json(&format!(r#"{{
+        "schema": "binding.evidence.v1",
+        "component": "FormA",
+        "target": "react",
+        "complete": true,
+        "pcm_components": ["FormA", "BannerA"],
+        "provenance": {{
+            "inputs": [{{ "path": "a.pcm", "sha256": "sha256:{sha_a}" }}],
+            "outputs": [{{ "path": "a.mount.tsx", "sha256": "sha256:{sha_ma}" }}]
+        }},
+        "mounted_instances": [{{ "instance": "FormA", "component": "FormA" }}],
+        "edges": [{{ "instance": "FormA", "kind": "signal", "from": "FormA.submit", "to": "app.doSubmit" }}]
+    }}"#)).unwrap();
+    let ev_banner_a = json::parse_json(&format!(r#"{{
+        "schema": "binding.evidence.v1",
+        "component": "BannerA",
+        "target": "react",
+        "complete": true,
+        "pcm_components": ["FormA", "BannerA"],
+        "provenance": {{
+            "inputs": [{{ "path": "a.pcm", "sha256": "sha256:{sha_a}" }}],
+            "outputs": [{{ "path": "a.mount.tsx", "sha256": "sha256:{sha_ma}" }}]
+        }},
+        "mounted_instances": [{{ "instance": "BannerA", "component": "BannerA" }}],
+        "edges": [{{ "instance": "BannerA", "kind": "signal", "from": "BannerA.dismiss", "to": "app.doDismiss" }}]
+    }}"#)).unwrap();
+    let ev_form_b = json::parse_json(&format!(r#"{{
+        "schema": "binding.evidence.v1",
+        "component": "FormB",
+        "target": "react",
+        "complete": true,
+        "pcm_components": ["FormB"],
+        "provenance": {{
+            "inputs": [{{ "path": "b.pcm", "sha256": "sha256:{sha_b}" }}],
+            "outputs": [{{ "path": "b.mount.tsx", "sha256": "sha256:{sha_mb}" }}]
+        }},
+        "mounted_instances": [{{ "instance": "FormB", "component": "FormB" }}],
+        "edges": [{{ "instance": "FormB", "kind": "signal", "from": "FormB.save", "to": "app.doSave" }}]
+    }}"#)).unwrap();
+
+    // 1. All 3 evidence files present + outputs untampered -> PASS
+    let rep_ok = checker::check_rail(&rail, &checker::CheckContext {
+        ui_manifests: vec![ui.clone()],
+        machine_manifests: vec![mach.clone()],
+        binding_evidences: vec![ev_form_a.clone(), ev_banner_a.clone(), ev_form_b.clone()],
+        provenance_base_dir: Some(dir.clone()),
+        require_binding_evidence: true,
+        expected_pcm_files: vec![dir.join("a.pcm"), dir.join("b.pcm")],
+        require_output_provenance: true,
+        ..Default::default()
+    });
+    assert_eq!(rep_ok.outcome, checker::CheckOutcome::Pass, "{:?}", rep_ok.diagnostics);
+
+    // 2. Drop b.pcm's evidence -> INCOMPLETE (RAIL-BINDING-INCOMPLETE)
+    let rep_drop_pcm = checker::check_rail(&rail, &checker::CheckContext {
+        ui_manifests: vec![ui.clone()],
+        machine_manifests: vec![mach.clone()],
+        binding_evidences: vec![ev_form_a.clone(), ev_banner_a.clone()],
+        provenance_base_dir: Some(dir.clone()),
+        require_binding_evidence: true,
+        expected_pcm_files: vec![dir.join("a.pcm"), dir.join("b.pcm")],
+        require_output_provenance: true,
+        ..Default::default()
+    });
+    assert_eq!(rep_drop_pcm.outcome, checker::CheckOutcome::Incomplete, "{:?}", rep_drop_pcm.diagnostics);
+    assert!(rep_drop_pcm.diagnostics.iter().any(|d| d.code == "RAIL-BINDING-INCOMPLETE" && d.message.contains("b.pcm")), "{:?}", rep_drop_pcm.diagnostics);
+
+    // 3. Drop 1 of 2 sibling mounts from multi-mount a.pcm (drop BannerA) -> INCOMPLETE
+    let rep_drop_sib = checker::check_rail(&rail, &checker::CheckContext {
+        ui_manifests: vec![ui.clone()],
+        machine_manifests: vec![mach.clone()],
+        binding_evidences: vec![ev_form_a.clone(), ev_form_b.clone()],
+        provenance_base_dir: Some(dir.clone()),
+        require_binding_evidence: true,
+        expected_pcm_files: vec![dir.join("a.pcm"), dir.join("b.pcm")],
+        require_output_provenance: true,
+        ..Default::default()
+    });
+    assert_eq!(rep_drop_sib.outcome, checker::CheckOutcome::Incomplete, "{:?}", rep_drop_sib.diagnostics);
+    assert!(rep_drop_sib.diagnostics.iter().any(|d| d.code == "RAIL-BINDING-INCOMPLETE" && d.message.contains("BannerA")), "{:?}", rep_drop_sib.diagnostics);
+
+    // 4. Tamper 1 byte in a.mount.tsx on disk -> INCOMPLETE (RAIL-PROVENANCE-STALE)
+    std::fs::write(dir.join("a.mount.tsx"), b"// TAMPERED mount A\nexport function FormAMount() {}\n").unwrap();
+    let rep_tamper = checker::check_rail(&rail, &checker::CheckContext {
+        ui_manifests: vec![ui.clone()],
+        machine_manifests: vec![mach.clone()],
+        binding_evidences: vec![ev_form_a.clone(), ev_banner_a.clone(), ev_form_b.clone()],
+        provenance_base_dir: Some(dir.clone()),
+        require_binding_evidence: true,
+        expected_pcm_files: vec![dir.join("a.pcm"), dir.join("b.pcm")],
+        require_output_provenance: true,
+        ..Default::default()
+    });
+    assert_eq!(rep_tamper.outcome, checker::CheckOutcome::Incomplete, "{:?}", rep_tamper.diagnostics);
+    assert!(rep_tamper.diagnostics.iter().any(|d| d.code == "RAIL-PROVENANCE-STALE" && d.message.contains("a.mount.tsx")), "{:?}", rep_tamper.diagnostics);
+
+    // 5. Missing provenance.outputs when require_output_provenance=true -> INCOMPLETE
+    std::fs::write(dir.join("a.mount.tsx"), mount_a_bytes).unwrap();
+    let ev_no_out = json::parse_json(&format!(r#"{{
+        "schema": "binding.evidence.v1",
+        "component": "FormB",
+        "target": "react",
+        "complete": true,
+        "provenance": {{ "inputs": [{{ "path": "b.pcm", "sha256": "sha256:{sha_b}" }}] }},
+        "mounted_instances": [{{ "instance": "FormB", "component": "FormB" }}],
+        "edges": [{{ "instance": "FormB", "kind": "signal", "from": "FormB.save", "to": "app.doSave" }}]
+    }}"#)).unwrap();
+    let rep_no_out = checker::check_rail(&rail, &checker::CheckContext {
+        ui_manifests: vec![ui.clone()],
+        machine_manifests: vec![mach.clone()],
+        binding_evidences: vec![ev_form_a.clone(), ev_banner_a.clone(), ev_no_out],
+        provenance_base_dir: Some(dir.clone()),
+        require_binding_evidence: true,
+        expected_pcm_files: vec![dir.join("a.pcm"), dir.join("b.pcm")],
+        require_output_provenance: true,
+        ..Default::default()
+    });
+    assert_eq!(rep_no_out.outcome, checker::CheckOutcome::Incomplete, "{:?}", rep_no_out.diagnostics);
+    assert!(rep_no_out.diagnostics.iter().any(|d| d.code == "RAIL-BINDING-INCOMPLETE" && d.message.contains("output provenance")), "{:?}", rep_no_out.diagnostics);
+
+    // 6. require_output_provenance=true with 0 bindings -> INCOMPLETE
+    let rep_zero = checker::check_rail(&rail, &checker::CheckContext {
+        ui_manifests: vec![ui.clone()],
+        machine_manifests: vec![mach.clone()],
+        binding_evidences: vec![],
+        provenance_base_dir: Some(dir.clone()),
+        require_output_provenance: true,
+        ..Default::default()
+    });
+    assert_eq!(rep_zero.outcome, checker::CheckOutcome::Incomplete, "{:?}", rep_zero.diagnostics);
+
+    // 7. Arbitrary unrelated file in provenance.outputs (not a matching .mount.tsx) -> INCOMPLETE
+    let unrelated_bytes = b"[package]\nname = \"dummy\"\n";
+    std::fs::write(dir.join("Cargo.toml"), unrelated_bytes).unwrap();
+    let sha_cargo = airail_core::sha256::sha256_hex(unrelated_bytes);
+    let ev_bad_out = json::parse_json(&format!(r#"{{
+        "schema": "binding.evidence.v1",
+        "component": "FormB",
+        "target": "react",
+        "complete": true,
+        "provenance": {{
+            "inputs": [{{ "path": "b.pcm", "sha256": "sha256:{sha_b}" }}],
+            "outputs": [{{ "path": "Cargo.toml", "sha256": "sha256:{sha_cargo}" }}]
+        }},
+        "mounted_instances": [{{ "instance": "FormB", "component": "FormB" }}],
+        "edges": [{{ "instance": "FormB", "kind": "signal", "from": "FormB.save", "to": "app.doSave" }}]
+    }}"#)).unwrap();
+    let rep_bad_out = checker::check_rail(&rail, &checker::CheckContext {
+        ui_manifests: vec![ui.clone()],
+        machine_manifests: vec![mach.clone()],
+        binding_evidences: vec![ev_form_a.clone(), ev_banner_a.clone(), ev_bad_out],
+        provenance_base_dir: Some(dir.clone()),
+        require_binding_evidence: true,
+        expected_pcm_files: vec![dir.join("a.pcm"), dir.join("b.pcm")],
+        require_output_provenance: true,
+        ..Default::default()
+    });
+    assert_eq!(rep_bad_out.outcome, checker::CheckOutcome::Incomplete, "{:?}", rep_bad_out.diagnostics);
+    assert!(rep_bad_out.diagnostics.iter().any(|d| d.code == "RAIL-BINDING-INCOMPLETE" && d.message.contains("b.mount.tsx")), "{:?}", rep_bad_out.diagnostics);
+
+    // 8. One binding listing TWO `.pcm` files cannot cover both expected_pcm files -> INCOMPLETE
+    let ev_multi_pcm = json::parse_json(&format!(r#"{{
+        "schema": "binding.evidence.v1",
+        "component": "FormA",
+        "target": "react",
+        "complete": true,
+        "provenance": {{
+            "inputs": [
+                {{ "path": "a.pcm", "sha256": "sha256:{sha_a}" }},
+                {{ "path": "b.pcm", "sha256": "sha256:{sha_b}" }}
+            ],
+            "outputs": [{{ "path": "a.mount.tsx", "sha256": "sha256:{sha_ma}" }}]
+        }},
+        "mounted_instances": [{{ "instance": "FormA", "component": "FormA" }}],
+        "edges": [{{ "instance": "FormA", "kind": "signal", "from": "FormA.submit", "to": "app.doSubmit" }}]
+    }}"#)).unwrap();
+    let rep_multi_pcm = checker::check_rail(&rail, &checker::CheckContext {
+        ui_manifests: vec![ui.clone()],
+        machine_manifests: vec![mach.clone()],
+        binding_evidences: vec![ev_multi_pcm],
+        provenance_base_dir: Some(dir.clone()),
+        require_binding_evidence: true,
+        expected_pcm_files: vec![dir.join("a.pcm"), dir.join("b.pcm")],
+        require_output_provenance: true,
+        ..Default::default()
+    });
+    assert_eq!(rep_multi_pcm.outcome, checker::CheckOutcome::Incomplete, "{:?}", rep_multi_pcm.diagnostics);
+    assert!(rep_multi_pcm.diagnostics.iter().any(|d| d.code == "RAIL-BINDING-INCOMPLETE" && d.message.contains("single owning `.pcm`")), "{:?}", rep_multi_pcm.diagnostics);
+
+    // 9. Equivalent relative paths (`./a.pcm` vs `a.pcm`) canonicalize to the SAME sibling group -> PASS
+    let ev_banner_rel = json::parse_json(&format!(r#"{{
+        "schema": "binding.evidence.v1",
+        "component": "BannerA",
+        "target": "react",
+        "complete": true,
+        "pcm_components": ["FormA", "BannerA"],
+        "provenance": {{
+            "inputs": [{{ "path": "./a.pcm", "sha256": "sha256:{sha_a}" }}],
+            "outputs": [{{ "path": "a.mount.tsx", "sha256": "sha256:{sha_ma}" }}]
+        }},
+        "mounted_instances": [{{ "instance": "BannerA", "component": "BannerA" }}],
+        "edges": [{{ "instance": "BannerA", "kind": "signal", "from": "BannerA.dismiss", "to": "app.doDismiss" }}]
+    }}"#)).unwrap();
+    let rep_rel_sib = checker::check_rail(&rail, &checker::CheckContext {
+        ui_manifests: vec![ui.clone()],
+        machine_manifests: vec![mach.clone()],
+        binding_evidences: vec![ev_form_a.clone(), ev_banner_rel, ev_form_b.clone()],
+        provenance_base_dir: Some(dir.clone()),
+        require_binding_evidence: true,
+        expected_pcm_files: vec![dir.join("a.pcm"), dir.join("b.pcm")],
+        require_output_provenance: true,
+        ..Default::default()
+    });
+    assert_eq!(rep_rel_sib.outcome, checker::CheckOutcome::Pass, "{:?}", rep_rel_sib.diagnostics);
+
+    // 10. Inconsistent / omitted `pcm_components` on a sibling in the same `.pcm` group -> INCOMPLETE
+    let ev_banner_no_sib = json::parse_json(&format!(r#"{{
+        "schema": "binding.evidence.v1",
+        "component": "BannerA",
+        "target": "react",
+        "complete": true,
+        "provenance": {{
+            "inputs": [{{ "path": "a.pcm", "sha256": "sha256:{sha_a}" }}],
+            "outputs": [{{ "path": "a.mount.tsx", "sha256": "sha256:{sha_ma}" }}]
+        }},
+        "mounted_instances": [{{ "instance": "BannerA", "component": "BannerA" }}],
+        "edges": [{{ "instance": "BannerA", "kind": "signal", "from": "BannerA.dismiss", "to": "app.doDismiss" }}]
+    }}"#)).unwrap();
+    let rep_inconsistent = checker::check_rail(&rail, &checker::CheckContext {
+        ui_manifests: vec![ui],
+        machine_manifests: vec![mach],
+        binding_evidences: vec![ev_form_a, ev_banner_no_sib, ev_form_b],
+        provenance_base_dir: Some(dir.clone()),
+        require_binding_evidence: true,
+        expected_pcm_files: vec![dir.join("a.pcm"), dir.join("b.pcm")],
+        require_output_provenance: true,
+        ..Default::default()
+    });
+    assert_eq!(rep_inconsistent.outcome, checker::CheckOutcome::Incomplete, "{:?}", rep_inconsistent.diagnostics);
+    assert!(rep_inconsistent.diagnostics.iter().any(|d| d.code == "RAIL-BINDING-INCOMPLETE" && d.message.contains("inconsistent or missing `pcm_components`")), "{:?}", rep_inconsistent.diagnostics);
+
+    // 11. Workspace evidence merge preserves provenance from BOTH documents regardless of order!
+    let ws1 = json::parse_json(r#"{"schema":"workspace.evidence.v1","packages":[]}"#).unwrap();
+    let ws2 = json::parse_json(r#"{"schema":"workspace.evidence.v1","packages":[],"provenance":{"outputs":[{"path":"Cargo.toml","sha256":"0"}]}}"#).unwrap();
+    let merged = airail_core::workspace::merge_workspace_evidence(Some(ws1), ws2);
+    let merged_outs = merged.get("provenance").and_then(|p| p.get("outputs")).and_then(json::Json::as_arr).unwrap();
+    assert_eq!(merged_outs.len(), 1);
+
+    let _ = std::fs::remove_dir_all(&dir);
+}

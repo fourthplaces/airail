@@ -24,6 +24,15 @@ pub fn merge_workspace_evidence(existing: Option<Json>, incoming: Json) -> Json 
         .and_then(Json::as_str)
         .map(String::from);
 
+    let incoming_prov_inputs = incoming
+        .get("provenance")
+        .and_then(|p| p.get("inputs"))
+        .cloned();
+    let incoming_prov_outputs = incoming
+        .get("provenance")
+        .and_then(|p| p.get("outputs"))
+        .cloned();
+
     if let Json::Obj(ref mut map) = base {
         let base_eco = map.get("ecosystem").and_then(Json::as_str).map(String::from);
         if base_eco != incoming_eco && incoming_eco.is_some() {
@@ -33,6 +42,43 @@ pub fn merge_workspace_evidence(existing: Option<Json>, incoming: Json) -> Json 
             Some(Json::Arr(arr)) => arr.extend(incoming_pkgs),
             _ => {
                 map.insert("packages".into(), Json::Arr(incoming_pkgs));
+            }
+        }
+        if incoming_prov_inputs.is_some() || incoming_prov_outputs.is_some() {
+            let prov_obj = match map.get_mut("provenance") {
+                Some(Json::Obj(o)) => o,
+                _ => {
+                    map.insert("provenance".into(), Json::Obj(BTreeMap::new()));
+                    match map.get_mut("provenance") {
+                        Some(Json::Obj(o)) => o,
+                        _ => unreachable!(),
+                    }
+                }
+            };
+            for (field, incoming_val) in [
+                ("inputs", incoming_prov_inputs),
+                ("outputs", incoming_prov_outputs),
+            ] {
+                let Some(val) = incoming_val else { continue };
+                match (prov_obj.get_mut(field), val) {
+                    (Some(Json::Arr(base_arr)), Json::Arr(inc_arr)) => {
+                        if inc_arr.is_empty() {
+                            // Preserve empty array defect regardless of merge order!
+                            base_arr.push(Json::Obj(BTreeMap::new()));
+                        } else {
+                            base_arr.extend(inc_arr);
+                        }
+                    }
+                    (None, val) => {
+                        prov_obj.insert(field.into(), val);
+                    }
+                    (Some(existing), other) => {
+                        // Preserve malformed provenance deterministically.
+                        if matches!(existing, Json::Arr(_)) {
+                            *existing = other;
+                        }
+                    }
+                }
             }
         }
         base

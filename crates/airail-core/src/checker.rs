@@ -130,6 +130,12 @@ pub struct CheckContext {
     /// Strict Wave 4 profile: when `true` in `mode: closed`, every declared `mount` MUST have a
     /// matching, non-empty `binding.evidence.v1` record or checking returns `INCOMPLETE` (exit 3).
     pub require_binding_evidence: bool,
+    /// Optional explicit set of `.pcm` source files that MUST each be covered by a live-verified
+    /// `binding.evidence.v1` record in closed mode (closes the policy-only `.rail` partial-drop gap).
+    pub expected_pcm_files: Vec<PathBuf>,
+    /// When `true` in `mode: closed`, every `binding.evidence.v1` record MUST declare non-empty
+    /// `provenance.outputs` (SHA-256 of emitted `.mount.tsx`/`.dom.ts`), verified live on disk.
+    pub require_output_provenance: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -400,6 +406,93 @@ fn check_manifest_schemas(rail: &RailFile, ctx: &CheckContext, diags: &mut Vec<D
         }
 }
 
+fn verify_provenance_artifacts(
+    rail: &RailFile,
+    ctx: &CheckContext,
+    kind: &str,
+    field_name: &str,
+    artifacts: &[Json],
+    diags: &mut Vec<Diagnostic>,
+) {
+    for (idx, item) in artifacts.iter().enumerate() {
+        let Some(path_str) = item
+            .get("path")
+            .and_then(Json::as_str)
+            .filter(|s| !s.trim().is_empty())
+        else {
+            diags.push(Diagnostic::incomplete(
+                "RAIL-PROVENANCE-STALE",
+                rail.span.line,
+                format!("provenance:{kind}:{field_name}[{idx}]"),
+                format!("{kind} provenance.{field_name}[{idx}] is missing a non-empty `path` string"),
+            ));
+            continue;
+        };
+        let Some(expected_raw) = item.get("sha256").and_then(Json::as_str) else {
+            diags.push(Diagnostic::incomplete(
+                "RAIL-PROVENANCE-STALE",
+                rail.span.line,
+                format!("provenance:{kind}:{field_name}:{path_str}"),
+                format!("{kind} provenance {field_name} '{path_str}' is missing `sha256` digest"),
+            ));
+            continue;
+        };
+        let expected = expected_raw
+            .strip_prefix("sha256:")
+            .unwrap_or(expected_raw)
+            .to_ascii_lowercase();
+        let candidate = PathBuf::from(path_str);
+        if ctx.provenance_base_dir.is_some()
+            && candidate
+                .components()
+                .any(|c| matches!(c, std::path::Component::ParentDir))
+        {
+            diags.push(Diagnostic::incomplete(
+                "RAIL-PROVENANCE-STALE",
+                rail.span.line,
+                format!("provenance:{kind}:{field_name}:{path_str}"),
+                format!(
+                    "UNSAFE PROVENANCE PATH ({kind} {field_name}): '{path_str}' contains '..' outside provenance root"
+                ),
+            ));
+            continue;
+        }
+        let resolved = if candidate.is_absolute() {
+            candidate
+        } else if let Some(base) = &ctx.provenance_base_dir {
+            base.join(candidate)
+        } else {
+            candidate
+        };
+        match std::fs::read(&resolved) {
+            Ok(bytes) => {
+                let live = crate::sha256::sha256_hex(&bytes);
+                if live != expected {
+                    diags.push(Diagnostic::incomplete(
+                        "RAIL-PROVENANCE-STALE",
+                        rail.span.line,
+                        format!("provenance:{kind}:{field_name}:{path_str}"),
+                        format!(
+                            "STALE MANIFEST ({kind} {field_name}): '{path_str}' changed on disk (manifest={expected}, live={live}); regenerate artifacts before closed check"
+                        ),
+                    ));
+                }
+            }
+            Err(e) => {
+                diags.push(Diagnostic::incomplete(
+                    "RAIL-PROVENANCE-STALE",
+                    rail.span.line,
+                    format!("provenance:{kind}:{field_name}:{path_str}"),
+                    format!(
+                        "MISSING PROVENANCE ARTIFACT ({kind} {field_name}): cannot read '{}' to verify freshness ({e})",
+                        resolved.display()
+                    ),
+                ));
+            }
+        }
+    }
+}
+
 /// Completeness check: in `mode: closed` (or `ratchet`), missing required evidence produces
 /// `INCOMPLETE` rather than silently returning `PASS`.
 fn check_provenance_freshness(rail: &RailFile, ctx: &CheckContext, diags: &mut Vec<Diagnostic>) {
@@ -416,86 +509,23 @@ fn check_provenance_freshness(rail: &RailFile, ctx: &CheckContext, diags: &mut V
         .collect();
 
     for (kind, manifest) in manifests {
-        let Some(inputs) = manifest
-            .get("provenance")
-            .and_then(|p| p.get("inputs"))
-            .and_then(Json::as_arr)
-        else {
+        let Some(prov) = manifest.get("provenance") else {
             continue;
         };
-        for (inp_idx, inp) in inputs.iter().enumerate() {
-            let Some(path_str) = inp
-                .get("path")
-                .and_then(Json::as_str)
-                .filter(|s| !s.trim().is_empty())
-            else {
-                diags.push(Diagnostic::incomplete(
-                    "RAIL-PROVENANCE-STALE",
-                    rail.span.line,
-                    format!("provenance:{kind}:input[{inp_idx}]"),
-                    format!("{kind} provenance.inputs[{inp_idx}] is missing a non-empty `path` string"),
-                ));
-                continue;
-            };
-            let Some(expected_raw) = inp.get("sha256").and_then(Json::as_str) else {
-                diags.push(Diagnostic::incomplete(
-                    "RAIL-PROVENANCE-STALE",
-                    rail.span.line,
-                    format!("provenance:{kind}:{path_str}"),
-                    format!("{kind} provenance input '{path_str}' is missing `sha256` digest"),
-                ));
-                continue;
-            };
-            let expected = expected_raw
-                .strip_prefix("sha256:")
-                .unwrap_or(expected_raw)
-                .to_ascii_lowercase();
-            let candidate = PathBuf::from(path_str);
-            if ctx.provenance_base_dir.is_some()
-                && candidate
-                    .components()
-                    .any(|c| matches!(c, std::path::Component::ParentDir))
-            {
-                diags.push(Diagnostic::incomplete(
-                    "RAIL-PROVENANCE-STALE",
-                    rail.span.line,
-                    format!("provenance:{kind}:{path_str}"),
-                    format!(
-                        "UNSAFE PROVENANCE PATH ({kind}): '{path_str}' contains '..' outside provenance root"
-                    ),
-                ));
-                continue;
-            }
-            let resolved = if candidate.is_absolute() {
-                candidate
-            } else if let Some(base) = &ctx.provenance_base_dir {
-                base.join(candidate)
-            } else {
-                candidate
-            };
-            match std::fs::read(&resolved) {
-                Ok(bytes) => {
-                    let live = crate::sha256::sha256_hex(&bytes);
-                    if live != expected {
-                        diags.push(Diagnostic::incomplete(
-                            "RAIL-PROVENANCE-STALE",
-                            rail.span.line,
-                            format!("provenance:{kind}:{path_str}"),
-                            format!(
-                                "STALE MANIFEST ({kind}): '{path_str}' changed on disk (manifest={expected}, live={live}); regenerate manifests before closed check"
-                            ),
-                        ));
-                    }
+        if let Some(inputs) = prov.get("inputs").and_then(Json::as_arr) {
+            verify_provenance_artifacts(rail, ctx, kind, "inputs", inputs, diags);
+        }
+        if let Some(outputs_val) = prov.get("outputs") {
+            match outputs_val.as_arr() {
+                Some(outputs) if !outputs.is_empty() => {
+                    verify_provenance_artifacts(rail, ctx, kind, "outputs", outputs, diags);
                 }
-                Err(e) => {
+                _ => {
                     diags.push(Diagnostic::incomplete(
                         "RAIL-PROVENANCE-STALE",
                         rail.span.line,
-                        format!("provenance:{kind}:{path_str}"),
-                        format!(
-                            "MISSING PROVENANCE SOURCE ({kind}): cannot read '{}' to verify freshness ({e})",
-                            resolved.display()
-                        ),
+                        format!("provenance:{kind}:outputs"),
+                        format!("{kind} provenance.outputs must be a non-empty array when present"),
                     ));
                 }
             }
@@ -855,6 +885,92 @@ fn check_caps_and_security(rail: &RailFile, ctx: &CheckContext, diags: &mut Vec<
                     ),
                 ));
             }
+            if ctx.require_output_provenance {
+                let outputs_arr = binding
+                    .get("provenance")
+                    .and_then(|p| p.get("outputs"))
+                    .and_then(Json::as_arr);
+                let target_str = binding
+                    .get("target")
+                    .and_then(Json::as_str)
+                    .unwrap_or("");
+                let pcm_paths: Vec<&str> = binding
+                    .get("provenance")
+                    .and_then(|p| p.get("inputs"))
+                    .and_then(Json::as_arr)
+                    .map(|arr| {
+                        arr.iter()
+                            .filter_map(|inp| inp.get("path").and_then(Json::as_str))
+                            .filter(|p| p.ends_with(".pcm"))
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                let pcm_stem: Option<String> = if pcm_paths.len() == 1 {
+                    std::path::Path::new(pcm_paths[0])
+                        .file_stem()
+                        .and_then(|s| s.to_str())
+                        .map(String::from)
+                } else {
+                    None
+                };
+                if pcm_stem.is_none() {
+                    diags.push(Diagnostic::incomplete(
+                        "RAIL-BINDING-INCOMPLETE",
+                        rail.span.line,
+                        format!("binding:{component}:missing_owning_pcm"),
+                        format!(
+                            "binding.evidence.v1 for '{component}' must include exactly one owning `.pcm` file in `provenance.inputs` when `--require-output-provenance` is enabled"
+                        ),
+                    ));
+                }
+                let expected_names: Option<Vec<String>> = pcm_stem.as_ref().and_then(|stem| {
+                    match target_str {
+                        "react" => Some(vec![
+                            format!("{stem}.mount.tsx"),
+                            format!("{stem}.mounts.tsx"),
+                        ]),
+                        "dom" => Some(vec![format!("{stem}.mount.dom.ts")]),
+                        _ => None,
+                    }
+                });
+                let valid_mount_output = match (outputs_arr, &expected_names) {
+                    (Some(arr), Some(allowed)) if !arr.is_empty() => arr.iter().any(|out_entry| {
+                        let Some(out_path) = out_entry.get("path").and_then(Json::as_str) else {
+                            return false;
+                        };
+                        let fname = std::path::Path::new(out_path)
+                            .file_name()
+                            .and_then(|s| s.to_str())
+                            .unwrap_or(out_path);
+                        allowed.iter().any(|exp| exp == fname)
+                    }),
+                    _ => false,
+                };
+                if !valid_mount_output {
+                    let expected_desc = match &expected_names {
+                        Some(names) => names.join(" or "),
+                        None => format!("supported target ('react' or 'dom', got '{target_str}')"),
+                    };
+                    diags.push(Diagnostic::incomplete(
+                        "RAIL-BINDING-INCOMPLETE",
+                        rail.span.line,
+                        format!("binding:{component}:missing_output_provenance"),
+                        format!(
+                            "binding.evidence.v1 for '{component}' (target={target_str}) is missing exact mount output provenance ({expected_desc}) required by `--require-output-provenance`"
+                        ),
+                    ));
+                }
+                if binding.get("pcm_components").is_none() {
+                    diags.push(Diagnostic::incomplete(
+                        "RAIL-BINDING-INCOMPLETE",
+                        rail.span.line,
+                        format!("binding:{component}:missing_pcm_components"),
+                        format!(
+                            "binding.evidence.v1 for '{component}' is missing `pcm_components` sibling inventory required by `--require-output-provenance`"
+                        ),
+                    ));
+                }
+            }
         }
         let Some(edges) = binding.get("edges").and_then(Json::as_arr) else {
             if rail.mode == RailMode::Closed {
@@ -966,15 +1082,19 @@ fn check_caps_and_security(rail: &RailFile, ctx: &CheckContext, diags: &mut Vec<
         }
     }
 
-    // Enforce closed-mode evidence coverage & manifest completeness when `--require-binding-evidence`
-    // or `binding.evidence.v1` documents are supplied!
+    // Enforce closed-mode evidence coverage & manifest completeness when `--require-binding-evidence`,
+    // `--require-output-provenance`, `--expected-pcm`, or `binding.evidence.v1` documents are supplied!
     if rail.mode == RailMode::Closed {
-        if ctx.require_binding_evidence && ctx.binding_evidences.is_empty() {
+        if (ctx.require_binding_evidence
+            || ctx.require_output_provenance
+            || !ctx.expected_pcm_files.is_empty())
+            && ctx.binding_evidences.is_empty()
+        {
             diags.push(Diagnostic::incomplete(
                 "RAIL-BINDING-INCOMPLETE",
                 rail.span.line,
                 "binding:missing_required_evidence".to_string(),
-                "--require-binding-evidence requires at least one `binding.evidence.v1` document in closed mode".to_string(),
+                "--require-binding-evidence / --require-output-provenance / --expected-pcm requires at least one `binding.evidence.v1` document in closed mode".to_string(),
             ));
         }
         if !ctx.binding_evidences.is_empty() {
@@ -993,6 +1113,230 @@ fn check_caps_and_security(rail: &RailFile, ctx: &CheckContext, diags: &mut Vec<
                     "binding:missing_machine_manifest".to_string(),
                     "closed-mode `binding.evidence.v1` verification requires `--machine <machine.manifest.v1.json>`".to_string(),
                 ));
+            }
+        }
+
+        // Resolve each binding's unambiguous owning `.pcm` file (canonicalized) once so BOTH
+        // `--expected-pcm` coverage and multi-mount `pcm_components` sibling completeness share
+        // one canonical identity and a single binding cannot claim ownership of multiple `.pcm` files.
+        let mut owned_pcm_by_binding: Vec<Option<PathBuf>> =
+            Vec::with_capacity(ctx.binding_evidences.len());
+        let mut covered_canon_pcms: BTreeSet<PathBuf> = BTreeSet::new();
+        for binding in &ctx.binding_evidences {
+            let comp = binding
+                .get("component")
+                .and_then(Json::as_str)
+                .unwrap_or("<unknown>");
+            let pcm_paths: Vec<&str> = binding
+                .get("provenance")
+                .and_then(|p| p.get("inputs"))
+                .and_then(Json::as_arr)
+                .map(|arr| {
+                    arr.iter()
+                        .filter_map(|inp| inp.get("path").and_then(Json::as_str))
+                        .filter(|p| p.ends_with(".pcm"))
+                        .collect()
+                })
+                .unwrap_or_default();
+            if pcm_paths.len() > 1 {
+                diags.push(Diagnostic::incomplete(
+                    "RAIL-BINDING-INCOMPLETE",
+                    rail.span.line,
+                    format!("binding:{comp}:ambiguous_pcm_owner"),
+                    format!(
+                        "binding.evidence.v1 for '{comp}' lists {} `.pcm` files in `provenance.inputs` ({:?}); each binding record must have a single owning `.pcm` source",
+                        pcm_paths.len(),
+                        pcm_paths
+                    ),
+                ));
+                owned_pcm_by_binding.push(None);
+                continue;
+            }
+            let owner_canon = pcm_paths.first().and_then(|p| {
+                let cand = PathBuf::from(p);
+                let resolved = if cand.is_absolute() {
+                    cand
+                } else if let Some(base) = &ctx.provenance_base_dir {
+                    base.join(cand)
+                } else {
+                    cand
+                };
+                std::fs::canonicalize(&resolved).ok()
+            });
+            if let Some(ref canon) = owner_canon {
+                covered_canon_pcms.insert(canon.clone());
+            }
+            owned_pcm_by_binding.push(owner_canon);
+        }
+
+        // Enforce explicit `--expected-pcm` coverage: every expected `.pcm` file on disk MUST
+        // be the unambiguous owning `.pcm` source of at least one `binding.evidence.v1` record.
+        if !ctx.expected_pcm_files.is_empty() {
+            for expected_pcm in &ctx.expected_pcm_files {
+                let resolved = if expected_pcm.is_absolute() {
+                    expected_pcm.clone()
+                } else if let Some(base) = &ctx.provenance_base_dir {
+                    base.join(expected_pcm)
+                } else {
+                    expected_pcm.clone()
+                };
+                match std::fs::canonicalize(&resolved) {
+                    Ok(canon) => {
+                        if !covered_canon_pcms.contains(&canon) {
+                            diags.push(Diagnostic::incomplete(
+                                "RAIL-BINDING-INCOMPLETE",
+                                rail.span.line,
+                                format!("expected_pcm:missing:{}", expected_pcm.display()),
+                                format!(
+                                    "expected mount file '{}' has no covering `binding.evidence.v1` record in closed mode",
+                                    expected_pcm.display()
+                                ),
+                            ));
+                        }
+                    }
+                    Err(e) => {
+                        diags.push(Diagnostic::incomplete(
+                            "RAIL-BINDING-INCOMPLETE",
+                            rail.span.line,
+                            format!("expected_pcm:unreadable:{}", expected_pcm.display()),
+                            format!(
+                                "cannot read expected mount file '{}' ({e})",
+                                resolved.display()
+                            ),
+                        ));
+                    }
+                }
+            }
+        }
+
+        // Multi-mount `.pcm` completeness: keyed by `(canonical_pcm_path, target)`.
+        // If any binding in a `(canonical_pcm, target)` group declares `pcm_components`, EVERY
+        // sibling component MUST have a covering binding in the same group AND all bindings in the
+        // group must agree on the same `pcm_components` inventory.
+        type SiblingGroupMember = (String, Option<BTreeSet<String>>);
+        let mut seen_by_pcm_target: BTreeMap<(PathBuf, String), BTreeSet<String>> = BTreeMap::new();
+        let mut group_bindings: BTreeMap<(PathBuf, String), Vec<SiblingGroupMember>> =
+            BTreeMap::new();
+        let mut declared_siblings: Vec<(PathBuf, String, String, Vec<String>)> = Vec::new();
+        for (idx, binding) in ctx.binding_evidences.iter().enumerate() {
+            let Some(comp) = binding
+                .get("component")
+                .and_then(Json::as_str)
+                .filter(|s| !s.trim().is_empty())
+            else {
+                continue;
+            };
+            let target = binding
+                .get("target")
+                .and_then(Json::as_str)
+                .unwrap_or("default")
+                .to_string();
+            let owner_pcm = owned_pcm_by_binding.get(idx).and_then(|o| o.clone());
+
+            let parsed_sibs: Option<Vec<String>> = if let Some(sib_val) =
+                binding.get("pcm_components")
+            {
+                match sib_val.as_arr() {
+                    Some(arr)
+                        if !arr.is_empty()
+                            && arr.iter().all(|x| {
+                                x.as_str().map(|s| !s.trim().is_empty()).unwrap_or(false)
+                            }) =>
+                    {
+                        let sibs: Vec<String> = arr
+                            .iter()
+                            .filter_map(Json::as_str)
+                            .map(String::from)
+                            .collect();
+                        if !sibs.iter().any(|s| s == comp) {
+                            diags.push(Diagnostic::incomplete(
+                                "RAIL-BINDING-INCOMPLETE",
+                                rail.span.line,
+                                format!("binding:{comp}:pcm_components_self"),
+                                format!(
+                                    "binding.evidence.v1 for '{comp}' declares `pcm_components` without including itself"
+                                ),
+                            ));
+                        }
+                        Some(sibs)
+                    }
+                    _ => {
+                        diags.push(Diagnostic::incomplete(
+                            "RAIL-BINDING-INCOMPLETE",
+                            rail.span.line,
+                            format!("binding:{comp}:invalid_pcm_components"),
+                            format!(
+                                "binding.evidence.v1 for '{comp}' has invalid `pcm_components` (expected non-empty array of component names)"
+                            ),
+                        ));
+                        None
+                    }
+                }
+            } else {
+                None
+            };
+
+            let Some(pcm_canon) = owner_pcm else {
+                if parsed_sibs.is_some() {
+                    diags.push(Diagnostic::incomplete(
+                        "RAIL-BINDING-INCOMPLETE",
+                        rail.span.line,
+                        format!("binding:{comp}:pcm_components_missing_pcm"),
+                        format!(
+                            "binding.evidence.v1 for '{comp}' declares `pcm_components` without a valid owning `.pcm` file in `provenance.inputs`"
+                        ),
+                    ));
+                }
+                continue;
+            };
+
+            seen_by_pcm_target
+                .entry((pcm_canon.clone(), target.clone()))
+                .or_default()
+                .insert(comp.to_string());
+            let sib_set = parsed_sibs
+                .as_ref()
+                .map(|v| v.iter().cloned().collect::<BTreeSet<_>>());
+            group_bindings
+                .entry((pcm_canon.clone(), target.clone()))
+                .or_default()
+                .push((comp.to_string(), sib_set));
+            if let Some(sibs) = parsed_sibs {
+                declared_siblings.push((pcm_canon, target, comp.to_string(), sibs));
+            }
+        }
+        for (pcm_canon, target, comp, sibs) in declared_siblings {
+            let present = seen_by_pcm_target.get(&(pcm_canon.clone(), target.clone()));
+            for sib in sibs {
+                if !present.map(|s| s.contains(&sib)).unwrap_or(false) {
+                    diags.push(Diagnostic::incomplete(
+                        "RAIL-BINDING-INCOMPLETE",
+                        rail.span.line,
+                        format!("binding:{comp}:missing_sibling:{sib}:{target}"),
+                        format!(
+                            "binding.evidence.v1 for '{comp}' (target={target}, source='{}') declares sibling mount '{sib}', but no matching `binding.evidence.v1` for '{sib}' was provided",
+                            pcm_canon.display()
+                        ),
+                    ));
+                }
+            }
+        }
+        for ((pcm_canon, target), members) in group_bindings {
+            let first_declared = members.iter().find_map(|(_, s)| s.as_ref());
+            if let Some(expected_set) = first_declared {
+                for (comp, sib_opt) in &members {
+                    if sib_opt.as_ref() != Some(expected_set) {
+                        diags.push(Diagnostic::incomplete(
+                            "RAIL-BINDING-INCOMPLETE",
+                            rail.span.line,
+                            format!("binding:{comp}:inconsistent_pcm_components:{target}"),
+                            format!(
+                                "binding.evidence.v1 for '{comp}' (target={target}, source='{}') has inconsistent or missing `pcm_components` compared to sibling evidence",
+                                pcm_canon.display()
+                            ),
+                        ));
+                    }
+                }
             }
         }
     }

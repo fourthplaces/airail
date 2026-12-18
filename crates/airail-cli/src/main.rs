@@ -43,7 +43,7 @@ fn print_usage() {
     eprintln!(
         "Air Rail (`rail`) v0.2\n\
 Usage:\n\
-  rail check    [--policy <root.rail>] <file.rail...> [--ui <ui.manifest.json>...] [--machine <machine.manifest.json>...] [--host-schema <host.schema.json>] [--workspace <dir>...] [--evidence <workspace.evidence.v1.json>...] [--baseline <rail.baseline.json>] [--git-base <ref> | --base-baseline <base.json> | --git-base-baseline <ref:path>]\n\
+  rail check    [--policy <root.rail>] <file.rail...> [--ui <ui.manifest.json>...] [--machine <machine.manifest.json>...] [--binding <binding.evidence.v1.json>...] [--require-binding-evidence] [--expected-pcm <file-or-dir>...] [--require-output-provenance] [--provenance-root <dir>] [--host-schema <host.schema.json>] [--workspace <dir>...] [--evidence <workspace.evidence.v1.json>...] [--baseline <rail.baseline.json>] [--git-base <ref> | --base-baseline <base.json> | --git-base-baseline <ref:path>]\n\
   rail view     <file.rail>\n\
   rail plan     <file.rail> --out <topology.v1.json>\n\
   rail build    [--policy <root.rail>] <file.rail...> --out <dir> [--ui ...] [--machine ...] [--host-schema ...] [--workspace ... | --evidence ...]\n\
@@ -296,6 +296,39 @@ fn collect_workspace_evidence(ws_dir: &Path) -> json::Json {
     })
 }
 
+fn collect_pcm_files_recursive(
+    dir: &Path,
+    visited: &mut std::collections::BTreeSet<PathBuf>,
+    out: &mut Vec<PathBuf>,
+) -> Result<(), String> {
+    let canon_dir = fs::canonicalize(dir)
+        .map_err(|e| format!("failed to canonicalize directory '{}': {e}", dir.display()))?;
+    if !visited.insert(canon_dir) {
+        return Ok(());
+    }
+    let entries = fs::read_dir(dir)
+        .map_err(|e| format!("failed to read directory '{}': {e}", dir.display()))?;
+    let mut children: Vec<PathBuf> = Vec::new();
+    for entry in entries {
+        let entry = entry
+            .map_err(|e| format!("failed to read directory entry in '{}': {e}", dir.display()))?;
+        children.push(entry.path());
+    }
+    children.sort();
+    for p in children {
+        let meta = fs::metadata(&p)
+            .map_err(|e| format!("failed to inspect '{}': {e}", p.display()))?;
+        if meta.is_dir() {
+            collect_pcm_files_recursive(&p, visited, out)?;
+        } else if p.extension().and_then(|e| e.to_str()) == Some("pcm") {
+            let canon = fs::canonicalize(&p)
+                .map_err(|e| format!("failed to canonicalize '{}': {e}", p.display()))?;
+            out.push(canon);
+        }
+    }
+    Ok(())
+}
+
 fn load_rail(path: &str) -> (airail_core::ast::RailFile, String) {
     let src = fs::read_to_string(path).unwrap_or_else(|e| {
         eprintln!("rail: failed to read '{path}': {e}");
@@ -463,6 +496,69 @@ fn parse_check_args(args: &[String], cmd_name: &str) -> ParsedCheckArgs {
             }
             "--require-binding-evidence" => {
                 ctx.require_binding_evidence = true;
+                i += 1;
+            }
+            "--expected-pcm" => {
+                let p = args.get(i + 1).unwrap_or_else(|| {
+                    eprintln!("rail {cmd_name}: --expected-pcm requires a .pcm file or directory");
+                    process::exit(2);
+                });
+                let path = PathBuf::from(p);
+                if p.starts_with("--") && !path.exists() {
+                    eprintln!("rail {cmd_name}: --expected-pcm requires a .pcm file or directory (got flag '{p}')");
+                    process::exit(2);
+                }
+                let meta = fs::metadata(&path).unwrap_or_else(|e| {
+                    eprintln!(
+                        "rail {cmd_name}: --expected-pcm path '{}' cannot be accessed: {e}",
+                        path.display()
+                    );
+                    process::exit(1);
+                });
+                if meta.is_dir() {
+                    let mut found = Vec::new();
+                    let mut visited = std::collections::BTreeSet::new();
+                    if let Err(e) = collect_pcm_files_recursive(&path, &mut visited, &mut found) {
+                        eprintln!("rail {cmd_name}: --expected-pcm traversal error: {e}");
+                        process::exit(1);
+                    }
+                    found.sort();
+                    found.dedup();
+                    if found.is_empty() {
+                        eprintln!(
+                            "rail {cmd_name}: --expected-pcm directory '{}' contains 0 .pcm files",
+                            path.display()
+                        );
+                        process::exit(1);
+                    }
+                    ctx.expected_pcm_files.extend(found);
+                } else if meta.is_file() {
+                    if path.extension().and_then(|e| e.to_str()) != Some("pcm") {
+                        eprintln!(
+                            "rail {cmd_name}: --expected-pcm file '{}' must have a .pcm extension",
+                            path.display()
+                        );
+                        process::exit(1);
+                    }
+                    let canon = fs::canonicalize(&path).unwrap_or_else(|e| {
+                        eprintln!(
+                            "rail {cmd_name}: failed to canonicalize --expected-pcm '{}': {e}",
+                            path.display()
+                        );
+                        process::exit(1);
+                    });
+                    ctx.expected_pcm_files.push(canon);
+                } else {
+                    eprintln!(
+                        "rail {cmd_name}: --expected-pcm path '{}' is neither a file nor a directory",
+                        path.display()
+                    );
+                    process::exit(1);
+                }
+                i += 2;
+            }
+            "--require-output-provenance" => {
+                ctx.require_output_provenance = true;
                 i += 1;
             }
             "--provenance-root" => {
