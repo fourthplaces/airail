@@ -1009,9 +1009,24 @@ fn check_mount_block(
             format!("mount '{}' has no `to <source>` and no enclosing source context", mb.component),
         ));
     } else {
+        let mut seen_ctxs: BTreeSet<&str> = BTreeSet::new();
         for mp in eff_machines {
             let mut parts = mp.split('.');
             let cn = parts.next().unwrap_or("");
+            if !seen_ctxs.insert(cn) {
+                diags.push(Diagnostic::err_id(
+                    "RAIL-MOUNT-DUPLICATE-CTX",
+                    mb.span.line,
+                    &mb.component,
+                    Some(cn.to_string()),
+                    format!("mount:{}:duplicate_ctx:{cn}", mb.component),
+                    format!(
+                        "mount '{}' lists context '{}' more than once; mount at most one machine per context",
+                        mb.component, cn
+                    ),
+                ));
+                continue;
+            }
             let mn = parts.next();
             let mc = machine_ctxs.get(cn).copied();
             if !machine_ctxs.is_empty() && mc.is_none() {

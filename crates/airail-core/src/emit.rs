@@ -35,6 +35,8 @@ pub fn fnv1a64_hex(input: &str) -> String {
 pub fn emit_airlock_trust_toml(rail: &RailFile, source_text: &str) -> Result<String, Vec<Diagnostic>> {
     let mut diags: Vec<Diagnostic> = Vec::new();
     let mut domains: BTreeSet<String> = BTreeSet::new();
+    let mut rw_paths: BTreeSet<String> = BTreeSet::new();
+    let mut has_explicit_fs_cap = false;
     let mut total_budget_micro_usd: u64 = 0;
     let mut has_explicit_budget = false;
     let mut untrusted_inbound = false;
@@ -130,6 +132,30 @@ pub fn emit_airlock_trust_toml(rail: &RailFile, source_text: &str) -> Result<Str
                             }
                         }
                     }
+
+                if kind == "fs_workspace" {
+                    has_explicit_fs_cap = true;
+                    let is_read_only = attrs
+                        .get("mode")
+                        .and_then(Value::as_ident_or_str)
+                        .is_some_and(|m| m == "read" || m == "ro");
+                    if !is_read_only {
+                        let declared_paths = attrs
+                            .get("rw_paths")
+                            .or_else(|| attrs.get("paths"))
+                            .and_then(Value::as_string_list)
+                            .unwrap_or_default();
+                        if declared_paths.is_empty() {
+                            rw_paths.insert("./workspace".to_string());
+                        } else {
+                            for p in declared_paths {
+                                if !p.trim().is_empty() {
+                                    rw_paths.insert(p);
+                                }
+                            }
+                        }
+                    }
+                }
 
                 let irreversible = attrs.get("irreversible") == Some(&Value::Bool(true));
                 let egress_label = if irreversible {
@@ -233,9 +259,14 @@ pub fn emit_airlock_trust_toml(rail: &RailFile, source_text: &str) -> Result<Str
     }
 
     let dom_list: Vec<String> = domains.iter().map(|d| escape_json(d)).collect();
+    let rw_list: Vec<String> = if has_explicit_fs_cap {
+        rw_paths.iter().map(|p| escape_json(p)).collect()
+    } else {
+        vec!["\"./workspace\"".to_string()]
+    };
     out.push_str("[fence]\n");
     out.push_str("fail_closed = true\n");
-    out.push_str("rw_paths = [\"./workspace\"]\n");
+    out.push_str(&format!("rw_paths = [{}]\n", rw_list.join(", ")));
     out.push_str("hide_globs = [\".env\", \".env.*\", \"*.key\", \"*.pem\"]\n");
     out.push_str("forbid_paths = [\"$HOME/.ssh\", \"$HOME/Documents\", \"$HOME/Library/Keychains\", \"/Volumes\"]\n");
     out.push_str(&format!("allow_domains = [{}]\n", dom_list.join(", ")));

@@ -451,14 +451,63 @@ fn check_cap_diff(base: &[CapItem], head: &[CapItem], findings: &mut Vec<DiffFin
                                             severity: "WIDENING",
                                             category: "scope",
                                             message: format!(
-                                                "cap '{label}' changed store scope from {} to {} (requires review)",
+                                                "cap '{label}' changed scope from {} to {} (requires review)",
                                                 bs.display(),
                                                 hs.display()
                                             ),
                                         });
                                     }
                                 }
-                                _ => {}
+                                (Some(_), _)
+                                    if ak == "max"
+                                        || ak == "irreversible"
+                                        || ak == "tools"
+                                        || ak == "allow" => {}
+                                (None, _)
+                                    if ak == "max"
+                                        || ak == "irreversible"
+                                        || ak == "tools"
+                                        || ak == "allow" => {}
+                                (Some(bv), hv) => {
+                                    if bv.display() != hv.display() {
+                                        findings.push(DiffFinding {
+                                            severity: "WIDENING",
+                                            category: "cap",
+                                            message: format!(
+                                                "cap '{label}' changed `{ak}` from {} to {} (requires review)",
+                                                bv.display(),
+                                                hv.display()
+                                            ),
+                                        });
+                                    }
+                                }
+                                (None, hv) => {
+                                    findings.push(DiffFinding {
+                                        severity: "WIDENING",
+                                        category: "cap",
+                                        message: format!(
+                                            "cap '{label}' added attribute `{ak}: {}` (requires review)",
+                                            hv.display()
+                                        ),
+                                    });
+                                }
+                            }
+                        }
+
+                        // Fail closed when any restricting capability attribute is removed
+                        // (removing `allow` narrows egress; `max`/`irreversible`/`tools` handled above).
+                        for (bk, bv) in *b_attrs {
+                            if !attrs.contains_key(bk)
+                                && !matches!(bk.as_str(), "max" | "irreversible" | "tools" | "allow")
+                            {
+                                findings.push(DiffFinding {
+                                    severity: "WIDENING",
+                                    category: "cap",
+                                    message: format!(
+                                        "cap '{label}' removed `{bk}: {}` constraint (requires review)",
+                                        bv.display()
+                                    ),
+                                });
                             }
                         }
                     }

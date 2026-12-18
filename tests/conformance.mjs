@@ -497,7 +497,7 @@ await test('Clean-Room Metal Demo: real Run-4 Invoice Desk compiles end-to-end w
   assert.ok(res.combined.includes('WALL PROOF CERT:'), res.combined);
 });
 
-await test('Mothership Gate 1-3 E2E: shared types.machine + multi-evidence merge + multi-file .pc + bodyless host widget + multi-context DOM/React/SwiftUI', async () => {
+await test('Mothership Gate 1-3 E2E: shared types.machine + multi-evidence + multi-file .pc + row host widget + submount override + LIVE DOM/TS/SwiftUI', async () => {
   const msDir = path.join(tmpDir, 'mothership_e2e');
   const pcAppDir = path.join(msDir, 'pc/app');
   const pcKitDir = path.join(msDir, 'pc/kit');
@@ -510,21 +510,23 @@ await test('Mothership Gate 1-3 E2E: shared types.machine + multi-evidence merge
   fs.mkdirSync(manDir, { recursive: true });
   fs.mkdirSync(outDir, { recursive: true });
 
-  // 1. Shared types.machine + 2 separate contexts (chat & composer), NO workspace.machine
+  // 1. Shared types.machine + 3 separate contexts (chat, composer, confirm), NO workspace.machine
   fs.writeFileSync(path.join(machDir, 'types.machine'), `types shared {
   enum MsgKind { user, assistant }
   struct MsgRow { id: string, kind: MsgKind, body: string }
 }
 `);
   fs.writeFileSync(path.join(machDir, 'chat.machine'), `context chat (layer: domain) {
-  struct ChatUi { title: string, showPreview: bool, previewMd: string, messages: MsgRow[] }
+  struct ChatUi { title: string, showPreview: bool, confirmOpen: bool, previewMd: string, messages: MsgRow[] }
   in linkOpened(href: string)
+  in rowLinkOpened(id: string, href: string)
   in messageCopied(id: string)
   machine flow {
-    data { title: string = "Room", showPreview: bool = true, previewMd: string = "# Hi", messages: MsgRow[] = [] }
+    data { title: string = "Room", showPreview: bool = true, confirmOpen: bool = false, previewMd: string = "# Hi", messages: MsgRow[] = [] }
     states initial ready {
       ready {
         on linkOpened
+        on rowLinkOpened
         on messageCopied
       }
     }
@@ -548,6 +550,18 @@ await test('Mothership Gate 1-3 E2E: shared types.machine + multi-evidence merge
   pub view draft: DraftUi reads flow
 }
 `);
+  fs.writeFileSync(path.join(machDir, 'confirm.machine'), `context confirm (layer: domain) {
+  struct ConfirmUi { prompt: string }
+  in accepted
+  machine flow {
+    data { prompt: string = "Delete?" }
+    states initial open {
+      open { on accepted }
+    }
+  }
+  pub view ui: ConfirmUi reads flow
+}
+`);
 
   // Verify workspace-less `machine check` + batch `machine inspect --json --out` with shared types.machine!
   const chkMach = run(BINS.machine, [
@@ -555,6 +569,7 @@ await test('Mothership Gate 1-3 E2E: shared types.machine + multi-evidence merge
     path.join(machDir, 'types.machine'),
     path.join(machDir, 'chat.machine'),
     path.join(machDir, 'composer.machine'),
+    path.join(machDir, 'confirm.machine'),
   ]);
   assert.equal(chkMach.code, 0, chkMach.combined);
 
@@ -563,23 +578,29 @@ await test('Mothership Gate 1-3 E2E: shared types.machine + multi-evidence merge
     path.join(machDir, 'types.machine'),
     path.join(machDir, 'chat.machine'),
     path.join(machDir, 'composer.machine'),
+    path.join(machDir, 'confirm.machine'),
   ]);
   assert.equal(inspMach.code, 0, inspMach.combined);
   const chatManifest = JSON.parse(fs.readFileSync(path.join(manDir, 'chat.manifest.v1.json'), 'utf8'));
   assert.ok(chatManifest.types.MsgKind?.variants?.includes('assistant'), 'shared enum must resolve into manifest');
   assert.equal(chatManifest.views.ui.fields.messages, 'MsgRow[]');
 
-  // 2. Multi-file .pc graph: pc/kit/markdown.pc (bodyless host widget) + pc/kit/row.pc + pc/app/chat.pc
+  // 2. Multi-file .pc graph: pc/kit/markdown.pc (bodyless host widget) + pc/kit/row.pc (embeds MarkdownStream!) + pc/app/chat.pc
   fs.writeFileSync(path.join(pcKitDir, 'markdown.pc'), `public component MarkdownStream {
   prop markdown: string = ""
   signal linkClicked(href: string)
 }
 `);
-  fs.writeFileSync(path.join(pcKitDir, 'row.pc'), `public component MessageRow {
+  fs.writeFileSync(path.join(pcKitDir, 'row.pc'), `import "./markdown.pc" as md
+
+public component MessageRow {
   prop body: string = ""
   signal copied
+  signal linkClicked(href: string)
   render div rowRoot {
-    span { text body }
+    md.MarkdownStream (markdown: body) {
+      on linkClicked -> linkClicked
+    }
     button copyBtn (type: "button") {
       on press -> copied
       text "Copy"
@@ -590,6 +611,18 @@ await test('Mothership Gate 1-3 E2E: shared types.machine + multi-evidence merge
   fs.writeFileSync(path.join(pcAppDir, 'chat.pc'), `import "../kit/markdown.pc" as md
 import "../kit/row.pc" as rows
 
+public component ConfirmDialog {
+  prop prompt: string = ""
+  signal accepted
+  render div dlg {
+    span { text prompt }
+    button okBtn (type: "button") {
+      on press -> accepted
+      text "OK"
+    }
+  }
+}
+
 public component ChatColumn {
   prop title: string = ""
   prop draftText: string = ""
@@ -599,6 +632,7 @@ public component ChatColumn {
     h2 { text title }
     slot messages { text "No messages" }
     slot previewSlot { text "" }
+    slot modalSlot { text "" }
     input draftIn (type: "text", value: draftText) {
       on input -> draftChanged
     }
@@ -620,7 +654,7 @@ public component ChatColumn {
   assert.ok(uiMan.components.MarkdownStream, 'imported bodyless MarkdownStream host widget must be exported');
   assert.equal(uiMan.components.MarkdownStream.ports.linkClicked.kind, 'signal');
 
-  // 3. Repeatable polyglot --evidence (Rust + TS) + multi-context mount + expanded mothership caps
+  // 3. Repeatable polyglot --evidence (Rust + TS) + multi-context mount + submount override + expanded mothership caps
   const rustEv = path.join(manDir, 'rust.ev.json');
   const tsEv = path.join(manDir, 'ts.ev.json');
   fs.writeFileSync(rustEv, JSON.stringify({
@@ -638,7 +672,7 @@ public component ChatColumn {
   fs.writeFileSync(railPath, `rail chat_app (version: v1, host: "mothership/v1", mode: closed) {
   layers [domain, app]
   cap {
-    fs_workspace ws (scope: folder(root))
+    fs_workspace ws (mode: read, paths: ["./docs"])
     shell_watch watch (cost: 0)
     surface tab (kind: live)
     agent_turn spec (role: reviewer)
@@ -654,10 +688,15 @@ public component ChatColumn {
     each messages <- chat.ui.messages (key: id) as MessageRow {
       body <- row.body
       on copied -> chat.messageCopied(row.id)
+      on linkClicked -> chat.rowLinkOpened(row.id)
     }
     when chat.ui.showPreview mount MarkdownStream at previewSlot {
       markdown <- chat.ui.previewMd
       on linkClicked -> chat.linkOpened
+    }
+    when chat.ui.confirmOpen mount ConfirmDialog at modalSlot to confirm.flow {
+      prompt <- ui.prompt
+      on accepted -> accepted
     }
   }
 }
@@ -669,6 +708,7 @@ public component ChatColumn {
     '--ui', uiManPath,
     '--machine', path.join(manDir, 'chat.manifest.v1.json'),
     '--machine', path.join(manDir, 'composer.manifest.v1.json'),
+    '--machine', path.join(manDir, 'confirm.manifest.v1.json'),
     '--evidence', rustEv,
     '--evidence', tsEv,
   ]);
@@ -681,52 +721,245 @@ public component ChatColumn {
     '--ui', uiManPath,
     '--machine', path.join(manDir, 'chat.manifest.v1.json'),
     '--machine', path.join(manDir, 'composer.manifest.v1.json'),
+    '--machine', path.join(manDir, 'confirm.manifest.v1.json'),
     '--evidence', rustEv,
     '--evidence', tsEv,
     '--out', outDir,
   ]);
   assert.equal(railBuild.code, 0, railBuild.combined);
 
-  // 4. Emit DOM + React (--target react) + SwiftUI from ONE topology.v1.json + multi-file .pc graph!
+  // 4. Emit DOM (with RELATIVE `--runtime ./pc-dom.mjs`!) + React + SwiftUI from ONE topology.v1.json
   const mountsRes = run(BINS.dotwork, [
     'rail-mounts', path.join(outDir, 'topology.v1.json'),
     '--pc', path.join(pcAppDir, 'chat.pc'),
+    '--runtime', './pc-dom.mjs',
     '--target', 'all',
     '--out', outDir,
   ]);
   assert.equal(mountsRes.code, 0, mountsRes.combined);
 
-  // Verify multi-file DOM outputs (app/chat.pc.dom.mjs + kit/markdown.pc.dom.mjs + kit/row.pc.dom.mjs)
-  assert.ok(fs.existsSync(path.join(outDir, 'app/chat.pc.dom.mjs')), 'missing app/chat.pc.dom.mjs');
-  assert.ok(fs.existsSync(path.join(outDir, 'kit/markdown.pc.dom.mjs')), 'missing kit/markdown.pc.dom.mjs');
-  assert.ok(fs.existsSync(path.join(outDir, 'kit/row.pc.dom.mjs')), 'missing kit/row.pc.dom.mjs');
+  // Verify nested relative runtime rewrite (`../pc-dom.mjs`) in subdir .pc.dom.mjs files!
+  const chatDomSrc = fs.readFileSync(path.join(outDir, 'app/chat.pc.dom.mjs'), 'utf8');
+  const rowDomSrc = fs.readFileSync(path.join(outDir, 'kit/row.pc.dom.mjs'), 'utf8');
+  assert.ok(chatDomSrc.includes('from "../pc-dom.mjs"'), chatDomSrc);
+  assert.ok(rowDomSrc.includes('from "../pc-dom.mjs"'), rowDomSrc);
 
-  const metalSrc = fs.readFileSync(path.join(outDir, 'chat_app.metal.mjs'), 'utf8');
-  assert.ok(metalSrc.includes('import { createChatColumn } from "./app/chat.pc.dom.mjs"'), metalSrc);
-  assert.ok(metalSrc.includes('import { createMarkdownStream } from "./kit/markdown.pc.dom.mjs"'), metalSrc);
-  assert.ok(metalSrc.includes('import { createMessageRow } from "./kit/row.pc.dom.mjs"'), metalSrc);
-  assert.ok(metalSrc.includes('const _ctx_chat = _resolveCtx(ctxMap, "chat.flow", null);'), metalSrc);
-  assert.ok(metalSrc.includes('const _ctx_composer = _resolveCtx(ctxMap, "composer.flow", null);'), metalSrc);
-  assert.ok(metalSrc.includes('_h.onSignal("linkClicked"'), metalSrc);
+  // 5. LIVE EXECUTION of multi-file `chat_app.metal.mjs` with host:MarkdownStream inside `each` MessageRow + `confirm.flow` override!
+  const pcDomSrcUrl = pathToFileURL(path.join(FOURTHPLACES, 'dotwork/libs/pc-dom/src/index.ts')).href;
+  fs.writeFileSync(path.join(outDir, 'pc-dom.mjs'), `export * from ${JSON.stringify(pcDomSrcUrl)};\n`);
+  const liveRunner = path.join(outDir, 'run_live.mjs');
+  fs.writeFileSync(liveRunner, `
+import assert from 'node:assert/strict';
 
-  // Verify `--target react` alias emits both ChatColumnScreen AND ChatColumnMount (useSyncExternalStore)
-  const reactOnlyRes = run(BINS.dotwork, [
-    'rail-mounts', path.join(outDir, 'topology.v1.json'),
-    '--pc', path.join(pcAppDir, 'chat.pc'),
-    '--target', 'react',
-    '--out', outDir,
-  ]);
-  assert.equal(reactOnlyRes.code, 0, reactOnlyRes.combined);
+// Minimal DOM shim supporting nested template parsing for live verification
+class NodeShim {
+  constructor(nodeType) { this.nodeType = nodeType; this.parentNode = null; this.childNodes = []; this._ls = new Map(); }
+  get firstChild() { return this.childNodes[0] ?? null; }
+  get nextSibling() { if (!this.parentNode) return null; const i = this.parentNode.childNodes.indexOf(this); return i >= 0 ? this.parentNode.childNodes[i + 1] ?? null : null; }
+  appendChild(ch) {
+    if (ch.nodeType === 11) { for (const c of [...ch.childNodes]) this.appendChild(c); return ch; }
+    if (ch.parentNode) ch.remove();
+    ch.parentNode = this; this.childNodes.push(ch); return ch;
+  }
+  insertBefore(ch, ref) {
+    if (!ref) return this.appendChild(ch);
+    if (ch.nodeType === 11) { for (const c of [...ch.childNodes]) this.insertBefore(c, ref); return ch; }
+    if (ch.parentNode) ch.remove();
+    const idx = this.childNodes.indexOf(ref);
+    ch.parentNode = this;
+    if (idx < 0) this.childNodes.push(ch); else this.childNodes.splice(idx, 0, ch);
+    return ch;
+  }
+  removeChild(ch) { ch.remove(); return ch; }
+  remove() { if (!this.parentNode) return; const i = this.parentNode.childNodes.indexOf(this); if (i >= 0) this.parentNode.childNodes.splice(i, 1); this.parentNode = null; }
+  addEventListener(t, fn) { if (!this._ls.has(t)) this._ls.set(t, new Set()); this._ls.get(t).add(fn); }
+  removeEventListener(t, fn) { this._ls.get(t)?.delete(fn); }
+  dispatchEvent(ev) {
+    ev.target ??= this; ev.preventDefault ??= () => {};
+    const path = []; let cur = this; while (cur) { path.push(cur); cur = cur.parentNode; }
+    ev.composedPath = () => path;
+    for (const n of path) { for (const fn of n._ls?.get(ev.type) ?? []) fn(ev); }
+  }
+  cloneNode(deep) {
+    const c = this.nodeType === 3 ? new TextShim(this.data) : this.nodeType === 8 ? new CommentShim(this.data) : new ElShim(this.tagName);
+    if (this.nodeType === 1) { c.className = this.className; for (const [k, v] of this._attrs) c._attrs.set(k, v); }
+    if (deep) for (const ch of this.childNodes) c.appendChild(ch.cloneNode(true));
+    return c;
+  }
+}
+class TextShim extends NodeShim { constructor(d) { super(3); this.data = String(d); } }
+class CommentShim extends NodeShim { constructor(d) { super(8); this.data = String(d); } }
+class FragShim extends NodeShim { constructor() { super(11); } }
+class ElShim extends NodeShim {
+  constructor(tag) { super(1); this.tagName = String(tag).toUpperCase(); this.className = ''; this._attrs = new Map(); this.style = {}; this.value = ''; }
+  setAttribute(k, v) { this._attrs.set(k, String(v)); if (k === 'class') this.className = String(v); }
+  getAttribute(k) { return this._attrs.get(k) ?? null; }
+  hasAttribute(k) { return this._attrs.has(k); }
+  querySelector() { return null; }
+  get textContent() { return this.childNodes.map((c) => c.nodeType === 3 ? c.data : c.nodeType === 1 ? c.textContent : '').join(''); }
+  set textContent(v) { this.childNodes = []; if (v) this.appendChild(new TextShim(v)); }
+  set innerHTML(html) {
+    this.childNodes = [];
+    const stack = [this];
+    const re = /<!--([\\s\\S]*?)-->|<\\/([a-zA-Z0-9-]+)>|<([a-zA-Z0-9-]+)([^>]*?)(\\/?)>|([^<]+)/g;
+    let m;
+    while ((m = re.exec(html))) {
+      const parent = stack[stack.length - 1];
+      if (m[1] !== undefined) parent.appendChild(new CommentShim(m[1]));
+      else if (m[2]) { if (stack.length > 1) stack.pop(); }
+      else if (m[3]) {
+        const el = new ElShim(m[3]);
+        const attrRe = /([a-zA-Z0-9_:-]+)(?:="([^"]*)")?/g;
+        let am;
+        while ((am = attrRe.exec(m[4] || ''))) el.setAttribute(am[1], am[2] ?? '');
+        parent.appendChild(el);
+        const voidTag = /^(input|br|hr|img|meta|link)$/i.test(m[3]);
+        if (!m[5] && !voidTag) stack.push(el);
+      } else if (m[6]) parent.appendChild(new TextShim(m[6]));
+    }
+  }
+}
+globalThis.Element = ElShim;
+globalThis.HTMLElement = ElShim;
+globalThis.document = {
+  head: new ElShim('head'),
+  createElement(tag) { const el = new ElShim(tag); if (tag === 'template') { el.content = new FragShim(); Object.defineProperty(el, 'innerHTML', { set(v) { el.content.childNodes = []; const tmp = new ElShim('div'); tmp.innerHTML = v; for (const c of [...tmp.childNodes]) el.content.appendChild(c); } }); } return el; },
+  createDocumentFragment: () => new FragShim(),
+  createTextNode: (t) => new TextShim(t),
+  createComment: (t) => new CommentShim(t),
+  addEventListener() {}, removeEventListener() {},
+};
+
+const { registerTargetAdapter } = await import('./pc-dom.mjs');
+const { mountChatColumn } = await import('./chat_app.metal.mjs');
+
+const widgetSpecs = [];
+registerTargetAdapter('host:MarkdownStream', (_el, spec) => {
+  widgetSpecs.push(spec);
+  return { update(p) { Object.assign(spec.params, p); }, destroy() {} };
+});
+
+const dispatched = [];
+function makeCtx(name, viewsObj) {
+  const subs = new Map();
+  return {
+    views: Object.fromEntries(Object.entries(viewsObj).map(([k, fn]) => [k, fn])),
+    subscribeView(v, cb) { if (!subs.has(v)) subs.set(v, new Set()); subs.get(v).add(cb); return () => subs.get(v).delete(cb); },
+    notify(v) { for (const cb of subs.get(v) ?? []) cb(); },
+    dispatch(fact, payload) { dispatched.push({ ctx: name, fact, payload }); },
+    canAccept() { return true; },
+    getStateEpoch() { return 1; },
+  };
+}
+
+let chatState = { title: 'Mothership', showPreview: true, confirmOpen: true, previewMd: '# Preview', messages: [{ id: 'm1', kind: 'assistant', body: '[Docs](https://dotwork.dev)' }] };
+let draftState = { text: 'hello' };
+let confirmState = { prompt: 'Confirm action?' };
+
+const chatCtx = makeCtx('chat', { ui: () => chatState });
+const composerCtx = makeCtx('composer', { draft: () => draftState });
+const confirmCtx = makeCtx('confirm', { ui: () => confirmState });
+
+const root = new ElShim('div');
+const app = mountChatColumn(root, { chat: chatCtx, composer: composerCtx, confirm: confirmCtx }, { injectCss: false });
+
+assert.ok(root.textContent.includes('Mothership'), 'chat title rendered');
+assert.ok(root.textContent.includes('Confirm action?'), 'independent confirm.flow submount rendered');
+assert.equal(widgetSpecs.length, 2, 'both MessageRow embedded MarkdownStream and preview MarkdownStream mounted');
+
+// 1. Trigger embedded MarkdownStream inside MessageRow (each row!) -> fires chat.rowLinkOpened({ id: 'm1', href: 'https://dotwork.dev' })
+const rowWidget = widgetSpecs.find((w) => w.params.markdown === '[Docs](https://dotwork.dev)');
+assert.ok(rowWidget, 'row MarkdownStream widget mounted with row.body');
+rowWidget.emit('linkClicked', { href: 'https://dotwork.dev' });
+
+// 2. Trigger standalone preview MarkdownStream -> fires chat.linkOpened({ href: 'https://preview.dev' })
+const previewWidget = widgetSpecs.find((w) => w.params.markdown === '# Preview');
+assert.ok(previewWidget, 'preview MarkdownStream widget mounted');
+previewWidget.emit('linkClicked', { href: 'https://preview.dev' });
+
+// 3. Trigger ConfirmDialog button -> fires confirm.accepted (independent submount context!)
+const okBtn = (function findBtn(n) { if (n.tagName === 'BUTTON' && n.textContent === 'OK') return n; for (const c of n.childNodes) { const r = findBtn(c); if (r) return r; } return null; })(root);
+assert.ok(okBtn, 'ConfirmDialog OK button rendered');
+okBtn.dispatchEvent({ type: 'click' });
+
+assert.deepEqual(dispatched, [
+  { ctx: 'chat', fact: 'rowLinkOpened', payload: { id: 'm1', href: 'https://dotwork.dev' } },
+  { ctx: 'chat', fact: 'linkOpened', payload: { href: 'https://preview.dev' } },
+  { ctx: 'confirm', fact: 'accepted', payload: {} },
+]);
+app.destroy();
+`);
+  const liveRes = run('node', [liveRunner]);
+  assert.equal(liveRes.code, 0, liveRes.combined);
+
+  // 6. Strict TypeScript typecheck on multi-context `--target react` output (including ConfirmDialogMount submount override!)
   const reactSrc = fs.readFileSync(path.join(outDir, 'chat_app.mounts.tsx'), 'utf8');
-  assert.ok(reactSrc.includes('export function ChatColumnScreen('), reactSrc);
   assert.ok(reactSrc.includes('export function ChatColumnMount('), reactSrc);
-  assert.ok(reactSrc.includes('React.useSyncExternalStore('), reactSrc);
+  assert.ok(reactSrc.includes('export function ConfirmDialogMount('), reactSrc);
+  assert.ok(reactSrc.includes('chat?.ui?.title'), reactSrc);
+  assert.ok(reactSrc.includes('React.createElement(ConfirmDialogMount, { ctx, Components })'), reactSrc);
+  const tscBin = path.join(FOURTHPLACES, 'dotwork/node_modules/.bin/tsc');
+  const uiMods = path.join(FOURTHPLACES, 'dotwork/libs/ui/node_modules');
+  const tscRes = run(tscBin, [
+    '--noEmit', '--strict', '--jsx', 'react', '--esModuleInterop', '--moduleResolution', 'node',
+    '--target', 'ES2022', '--skipLibCheck', '--baseUrl', uiMods, '--typeRoots', path.join(uiMods, '@types'),
+    path.join(outDir, 'chat_app.mounts.tsx'),
+  ]);
+  assert.equal(tscRes.code, 0, tscRes.combined);
 
-  // Verify multi-context SwiftUI output
+  // 7. Real `swiftc -typecheck` on multi-context SwiftUI output (with typed per-context protocols!)
   const swiftSrc = fs.readFileSync(path.join(outDir, 'chat_app.mounts.swift'), 'utf8');
-  assert.ok(swiftSrc.includes('public struct ChatColumnScreen<ChatStore: RailMachineStore, ComposerStore: RailMachineStore>: View'), swiftSrc);
-  assert.ok(swiftSrc.includes('composer.send(.messageSent)'), swiftSrc);
-  assert.ok(swiftSrc.includes('chat.send(.linkOpened(href: href))'), swiftSrc);
+  assert.ok(swiftSrc.includes('public struct ChatColumnScreen<ChatStore: ChatMachineStore, ComposerStore: ComposerMachineStore, ConfirmStore: ConfirmMachineStore>: View'), swiftSrc);
+  assert.ok(swiftSrc.includes('ConfirmDialogScreen(store: confirm)'), swiftSrc);
+  const swiftHarness = path.join(outDir, 'SwiftHarness.swift');
+  fs.writeFileSync(swiftHarness, `import SwiftUI
+import Observation
+public struct ChatRow: Identifiable { public let id: String; public let body: String }
+public struct ChatUi { public var title = ""; public var showPreview = true; public var confirmOpen = false; public var previewMd = ""; public var messages: [ChatRow] = [] }
+public enum ChatAct { case linkOpened(href: String); case rowLinkOpened(id: String, href: String); case messageCopied(id: String) }
+public enum ChatEv { case linkOpened, rowLinkOpened, messageCopied }
+public protocol ChatMachineStore: AnyObject, Observable {
+  var ui: ChatUi { get }
+  func send(_ a: ChatAct)
+  func canAccept(_ a: ChatEv) -> Bool
+}
+public struct DraftUi { public var text = "" }
+public enum CompAct { case draftUpdated(value: String); case messageSent }
+public enum CompEv { case draftUpdated, messageSent }
+public protocol ComposerMachineStore: AnyObject, Observable {
+  var draft: DraftUi { get }
+  func send(_ a: CompAct)
+  func canAccept(_ a: CompEv) -> Bool
+}
+public struct ConfUi { public var prompt = "" }
+public enum ConfAct { case accepted }
+public enum ConfEv { case accepted }
+public protocol ConfirmMachineStore: AnyObject, Observable {
+  var ui: ConfUi { get }
+  func send(_ a: ConfAct)
+  func canAccept(_ a: ConfEv) -> Bool
+}
+@Observable final class ChatS: ChatMachineStore { var ui = ChatUi(); func send(_ a: ChatAct) {}; func canAccept(_ a: ChatEv) -> Bool { true } }
+@Observable final class CompS: ComposerMachineStore { var draft = DraftUi(); func send(_ a: CompAct) {}; func canAccept(_ a: CompEv) -> Bool { true } }
+@Observable final class ConfS: ConfirmMachineStore { var ui = ConfUi(); func send(_ a: ConfAct) {}; func canAccept(_ a: ConfEv) -> Bool { true } }
+struct MessageRowView: View { let row: ChatRow; let onCopied: () -> Void; let onLinkClicked: (String) -> Void; var body: some View { EmptyView() } }
+struct MarkdownStreamView: View { let markdown: String; let onLinkClicked: (String) -> Void; let linkClickedDisabled: Bool; var body: some View { EmptyView() } }
+struct ConfirmDialogView: View { let prompt: String; let onAccepted: () -> Void; let acceptedDisabled: Bool; var body: some View { EmptyView() } }
+struct ChatColumnView<M: View, P: View, D: View>: View {
+  let title: String; let draftText: String
+  @ViewBuilder let messages: () -> M; @ViewBuilder let previewSlot: () -> P; @ViewBuilder let modalSlot: () -> D
+  let onDraftChanged: (String) -> Void; let onSent: () -> Void
+  let draftChangedDisabled: Bool; let sentDisabled: Bool
+  var body: some View { EmptyView() }
+}
+func _checkType(a: ChatS, b: CompS, c: ConfS) -> some View {
+  ChatColumnScreen(chat: a, composer: b, confirm: c)
+}
+`);
+  const swiftRes = run('swiftc', ['-typecheck', swiftHarness, path.join(outDir, 'chat_app.mounts.swift')], {
+    env: { ...process.env, DEVELOPER_DIR: '/Applications/Xcode.app/Contents/Developer' },
+  });
+  assert.equal(swiftRes.code, 0, swiftRes.combined);
 });
 
 fs.rmSync(tmpDir, { recursive: true, force: true });

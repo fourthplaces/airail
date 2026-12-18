@@ -860,4 +860,42 @@ rail chat_screen (version: v1, host: "mothership/v1", mode: closed) {
     let bad_ty = good_src.replace("on draftChanged -> composer.draftUpdated", "on draftChanged -> composer.badCount");
     let rep_bt = checker::check_rail(&parser::parse_rail(&bad_ty).unwrap(), &ctx);
     assert!(rep_bt.diagnostics.iter().any(|d| d.code == "RAIL-SIGNAL-PAYLOAD-MISMATCH"), "{:?}", rep_bt.diagnostics);
+
+    // Negative 5: Duplicate context in one mount (`chat.flow, chat.flow`) fails with RAIL-MOUNT-DUPLICATE-CTX
+    let dup_ctx = good_src.replace("to chat.flow, composer.flow", "to chat.flow, chat.flow");
+    let rep_dup = checker::check_rail(&parser::parse_rail(&dup_ctx).unwrap(), &ctx);
+    assert!(rep_dup.diagnostics.iter().any(|d| d.code == "RAIL-MOUNT-DUPLICATE-CTX"), "{:?}", rep_dup.diagnostics);
+
+    // Fail-closed generic capability diff & Airlock fence fidelity for fs_workspace / shell_watch
+    let base_fs = r#"
+rail folder_app (version: v1, host: "mothership/v1", mode: closed) {
+  cap {
+    fs_workspace ws (mode: read, paths: ["./docs"])
+    shell_watch watch (cost: 0, commands: ["git status"])
+  }
+}
+"#;
+    let wide_fs = r#"
+rail folder_app (version: v1, host: "mothership/v1", mode: closed) {
+  cap {
+    fs_workspace ws (mode: rw, paths: ["./docs", "./notes"])
+    shell_watch watch (cost: 0)
+  }
+}
+"#;
+    let b_rail = parser::parse_rail(base_fs).unwrap();
+    let w_rail = parser::parse_rail(wide_fs).unwrap();
+    let findings = diff::semantic_diff(&b_rail, &w_rail);
+    assert!(
+        findings.iter().any(|f| f.message.contains("changed `mode`")),
+        "expected mode change widening: {findings:?}"
+    );
+    assert!(
+        findings.iter().any(|f| f.message.contains("removed `commands:")),
+        "expected removed commands widening: {findings:?}"
+    );
+    let ro_toml = emit::emit_airlock_trust_toml(&b_rail, base_fs).unwrap();
+    let rw_toml = emit::emit_airlock_trust_toml(&w_rail, wide_fs).unwrap();
+    assert!(ro_toml.contains("rw_paths = []"), "{ro_toml}");
+    assert!(rw_toml.contains("rw_paths = [\"./docs\", \"./notes\"]"), "{rw_toml}");
 }
