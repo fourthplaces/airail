@@ -461,6 +461,10 @@ fn parse_check_args(args: &[String], cmd_name: &str) -> ParsedCheckArgs {
                 ctx.binding_evidences.push(j);
                 i += 2;
             }
+            "--require-binding-evidence" => {
+                ctx.require_binding_evidence = true;
+                i += 1;
+            }
             "--provenance-root" => {
                 let p = args.get(i + 1).unwrap_or_else(|| {
                     eprintln!("rail {cmd_name}: --provenance-root requires a directory");
@@ -858,13 +862,16 @@ fn cmd_build(args: &[String]) {
     write_atomic(&out_dir.join("trust.toml"), &trust_toml);
     write_atomic(&out_dir.join("topology.v1.json"), &topo_json);
     let store_policy_path = out_dir.join("store_policy.json");
+    let mut artifacts = vec![
+        ("trust.toml", airail_core::sha256::sha256_hex(trust_toml.as_bytes())),
+        ("topology.v1.json", airail_core::sha256::sha256_hex(topo_json.as_bytes())),
+    ];
     if let Some(store_json) = store_policy_json {
         write_atomic(&store_policy_path, &store_json);
-        println!(
-            "rail build: wrote canonical trust.toml, store_policy.json & topology.v1.json for '{}' to '{}'",
-            rail.name,
-            out_dir.display()
-        );
+        artifacts.push((
+            "store_policy.json",
+            airail_core::sha256::sha256_hex(store_json.as_bytes()),
+        ));
     } else {
         // Remove any stale store_policy.json from an earlier build; fail loudly on I/O errors
         // (ignoring only NotFound) so stale policy files can never survive silently.
@@ -879,12 +886,28 @@ fn cmd_build(args: &[String]) {
                 process::exit(1);
             }
         }
-        println!(
-            "rail build: wrote canonical trust.toml & topology.v1.json for '{}' to '{}'",
-            rail.name,
-            out_dir.display()
-        );
     }
+    // Commit coherent generation manifest LAST via atomic tmp->fsync->rename so consumers
+    // can verify the exact artifact set and SHA-256 digests of this build generation!
+    let mut manifest_json = format!(
+        "{{\n  \"schema\": \"rail.build.v1\",\n  \"rail\": \"{}\",\n  \"artifacts\": [\n",
+        rail.name
+    );
+    for (idx, (name, digest)) in artifacts.iter().enumerate() {
+        let comma = if idx + 1 < artifacts.len() { "," } else { "" };
+        manifest_json.push_str(&format!(
+            "    {{ \"file\": \"{name}\", \"sha256\": \"sha256:{digest}\" }}{comma}\n"
+        ));
+    }
+    manifest_json.push_str("  ]\n}\n");
+    write_atomic(&out_dir.join("build.manifest.v1.json"), &manifest_json);
+    let names: Vec<&str> = artifacts.iter().map(|(n, _)| *n).collect();
+    println!(
+        "rail build: wrote coherent generation ({} + build.manifest.v1.json) for '{}' to '{}'",
+        names.join(", "),
+        rail.name,
+        out_dir.display()
+    );
 }
 
 fn cmd_diff(args: &[String]) {

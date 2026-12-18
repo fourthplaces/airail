@@ -127,6 +127,9 @@ pub struct CheckContext {
     /// Optional base directory for resolving relative `provenance.inputs[].path` entries
     /// during live freshness checks in closed mode. Defaults to current working directory when `None`.
     pub provenance_base_dir: Option<PathBuf>,
+    /// Strict Wave 4 profile: when `true` in `mode: closed`, every declared `mount` MUST have a
+    /// matching, non-empty `binding.evidence.v1` record or checking returns `INCOMPLETE` (exit 3).
+    pub require_binding_evidence: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -808,6 +811,7 @@ fn check_caps_and_security(rail: &RailFile, ctx: &CheckContext, diags: &mut Vec<
 
     // Also enforce classified secret, taint sink, completeness, and wildcard-privileged rules
     // across decoupled `binding.evidence.v1` emitted by external UI mount compilers (e.g., `paperclip-mount`).
+    let mut covered_binding_components: BTreeMap<String, usize> = BTreeMap::new();
     for (binding_idx, binding) in ctx.binding_evidences.iter().enumerate() {
         let component_opt = binding
             .get("component")
@@ -863,6 +867,12 @@ fn check_caps_and_security(rail: &RailFile, ctx: &CheckContext, diags: &mut Vec<
             }
             continue;
         };
+        if let Some(comp_name) = component_opt {
+            let entry = covered_binding_components
+                .entry(comp_name.to_string())
+                .or_insert(0);
+            *entry = (*entry).max(edges.len());
+        }
         for (edge_idx, edge) in edges.iter().enumerate() {
             let from = edge.get("from").and_then(Json::as_str).unwrap_or("");
             let to = edge.get("to").and_then(Json::as_str).unwrap_or("");
@@ -953,6 +963,40 @@ fn check_caps_and_security(rail: &RailFile, ctx: &CheckContext, diags: &mut Vec<
                         ),
                     ));
                 }
+            }
+        }
+    }
+
+    // Enforce mount-to-evidence coverage whenever the strict Wave 4 profile is enabled OR
+    // decoupled `binding.evidence.v1` files are supplied alongside declared mounts in closed mode.
+    if rail.mode == RailMode::Closed
+        && (ctx.require_binding_evidence || !ctx.binding_evidences.is_empty())
+    {
+        for m in &rail.mounts {
+            match covered_binding_components.get(&m.component) {
+                None => {
+                    diags.push(Diagnostic::incomplete(
+                        "RAIL-BINDING-INCOMPLETE",
+                        m.span.line,
+                        format!("mount:{}:missing_binding_evidence", m.component),
+                        format!(
+                            "mount '{}' requires a matching `binding.evidence.v1` record in closed mode",
+                            m.component
+                        ),
+                    ));
+                }
+                Some(&edge_count) if !m.items.is_empty() && edge_count == 0 => {
+                    diags.push(Diagnostic::incomplete(
+                        "RAIL-BINDING-INCOMPLETE",
+                        m.span.line,
+                        format!("mount:{}:empty_binding_edges", m.component),
+                        format!(
+                            "binding.evidence.v1 for populated mount '{}' reported 0 edges",
+                            m.component
+                        ),
+                    ));
+                }
+                Some(_) => {}
             }
         }
     }

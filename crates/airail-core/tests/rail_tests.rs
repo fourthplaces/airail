@@ -1550,5 +1550,115 @@ rail app (version: v1, host: "h/v1", mode: closed) {
     );
     assert!(rep.diagnostics.iter().any(|d| d.code == "RAIL-WILDCARD-PRIVILEGED"));
 
+    // 4. Mandatory mount-to-evidence coverage under strict Wave 4 profile (`require_binding_evidence: true`):
+    let ui_ws = json::parse_json(r#"{
+        "schema": "ui.manifest.v1",
+        "components": {
+            "Workspace": { "ports": { "title": { "kind": "prop" } } }
+        }
+    }"#).unwrap();
+    let mach_ws = json::parse_json(r#"{
+        "schema": "machine.manifest.v1",
+        "context": "workspace",
+        "machines": { "flow": { "states": ["ready"] } },
+        "views": { "ui": { "pub": true, "type": "WsUi", "fields": { "title": "string" } } }
+    }"#).unwrap();
+    let rail_with_mount = parser::parse_rail(r#"
+rail ws_app (version: v1, host: "h/v1", mode: closed) {
+  mount Workspace to workspace.flow {
+    title <- ui.title
+  }
+}
+"#).unwrap();
+    // 4a. Missing binding evidence under strict mode -> INCOMPLETE!
+    assert_eq!(
+        checker::check_rail(
+            &rail_with_mount,
+            &checker::CheckContext {
+                ui_manifests: vec![ui_ws.clone()],
+                machine_manifests: vec![mach_ws.clone()],
+                require_binding_evidence: true,
+                ..Default::default()
+            }
+        )
+        .outcome,
+        checker::CheckOutcome::Incomplete
+    );
+    // 4b. Unrelated component evidence -> INCOMPLETE!
+    let unrelated = json::parse_json(&format!(
+        r#"{{
+            "schema": "binding.evidence.v1",
+            "component": "OtherPanel",
+            "complete": true,
+            "provenance": {{ "inputs": [{{ "path": "SettingsPanel.pcm", "sha256": "sha256:{pcm_sha}" }}] }},
+            "edges": [{{ "from": "workspace.ui.title", "to": "OtherPanel.title" }}]
+        }}"#
+    ))
+    .unwrap();
+    assert_eq!(
+        checker::check_rail(
+            &rail_with_mount,
+            &checker::CheckContext {
+                ui_manifests: vec![ui_ws.clone()],
+                machine_manifests: vec![mach_ws.clone()],
+                binding_evidences: vec![unrelated],
+                provenance_base_dir: Some(dir.clone()),
+                require_binding_evidence: true,
+                ..Default::default()
+            }
+        )
+        .outcome,
+        checker::CheckOutcome::Incomplete
+    );
+    // 4c. Matching component but empty edges for populated mount -> INCOMPLETE!
+    let empty_edges = json::parse_json(&format!(
+        r#"{{
+            "schema": "binding.evidence.v1",
+            "component": "Workspace",
+            "complete": true,
+            "provenance": {{ "inputs": [{{ "path": "SettingsPanel.pcm", "sha256": "sha256:{pcm_sha}" }}] }},
+            "edges": []
+        }}"#
+    ))
+    .unwrap();
+    assert_eq!(
+        checker::check_rail(
+            &rail_with_mount,
+            &checker::CheckContext {
+                ui_manifests: vec![ui_ws.clone()],
+                machine_manifests: vec![mach_ws.clone()],
+                binding_evidences: vec![empty_edges],
+                provenance_base_dir: Some(dir.clone()),
+                require_binding_evidence: true,
+                ..Default::default()
+            }
+        )
+        .outcome,
+        checker::CheckOutcome::Incomplete
+    );
+    // 4d. Matching component with complete non-empty edges & fresh provenance -> PASS!
+    let matched_ws = json::parse_json(&format!(
+        r#"{{
+            "schema": "binding.evidence.v1",
+            "component": "Workspace",
+            "complete": true,
+            "provenance": {{ "inputs": [{{ "path": "SettingsPanel.pcm", "sha256": "sha256:{pcm_sha}" }}] }},
+            "edges": [{{ "from": "workspace.ui.title", "to": "Workspace.title" }}]
+        }}"#
+    ))
+    .unwrap();
+    let rep_ws = checker::check_rail(
+        &rail_with_mount,
+        &checker::CheckContext {
+            ui_manifests: vec![ui_ws],
+            machine_manifests: vec![mach_ws],
+            binding_evidences: vec![matched_ws],
+            provenance_base_dir: Some(dir.clone()),
+            require_binding_evidence: true,
+            ..Default::default()
+        },
+    );
+    assert_eq!(rep_ws.outcome, checker::CheckOutcome::Pass, "{:?}", rep_ws.diagnostics);
+
     let _ = std::fs::remove_dir_all(&dir);
 }
