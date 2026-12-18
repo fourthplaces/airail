@@ -990,24 +990,57 @@ fn check_signal_payload(
     let Some(expected_fields) = fact_ctx.in_fact_fields.get(fact_name) else {
         return;
     };
-    let mut provided: BTreeMap<String, Option<String>> = BTreeMap::new();
+    let mut provided: BTreeMap<String, (Option<String>, Option<String>)> = BTreeMap::new();
     for (k, ty) in ui_params {
-        provided.insert(k.clone(), Some(ty.clone()));
+        provided.insert(k.clone(), (Some(ty.clone()), None));
     }
     for arg in &call.args {
-        let field_name = arg.rsplit('.').next().unwrap_or(arg).to_string();
-        let resolved_ty = if let Some(rest) = arg.strip_prefix("row.").or_else(|| arg.strip_prefix("item.")) {
-            let f = rest.split('.').next().unwrap_or(rest);
-            elem_struct_fields
-                .and_then(|ef| ef.get(f))
-                .and_then(Json::as_str)
-                .map(String::from)
-        } else if let Ok((Some(vc), local_path)) = scope.resolve_view(arg) {
-            lookup_view_field_type(vc.ctx_json, local_path).map(String::from)
-        } else {
-            None
+        let field_name = match &arg.name {
+            Some(n) => n.clone(),
+            None => match &arg.value {
+                FactArgValue::Path(p) => p.rsplit('.').next().unwrap_or(p).to_string(),
+                _ => continue,
+            },
         };
-        provided.insert(field_name, resolved_ty);
+        if let Some(ref explicit_name) = arg.name
+            && !expected_fields.is_empty()
+            && !expected_fields.contains_key(explicit_name)
+        {
+            let avail: Vec<&str> = expected_fields.keys().map(String::as_str).collect();
+            diags.push(Diagnostic::err_id(
+                "RAIL-SIGNAL-PAYLOAD-MISMATCH",
+                call.span.line,
+                target_comp,
+                Some(explicit_name.clone()),
+                format!("mount:{target_comp}:signal:{signal_name}:unknown_param:{explicit_name}"),
+                format!(
+                    "signal '{signal_name}' -> fact '{}' passes unknown parameter '{explicit_name}'{}",
+                    call.fact,
+                    format_available_list(&avail)
+                ),
+            ));
+            continue;
+        }
+        let resolved = match &arg.value {
+            FactArgValue::Str(s) => (Some("string".to_string()), Some(s.clone())),
+            FactArgValue::Int(_) | FactArgValue::Float(_) => (Some("number".to_string()), None),
+            FactArgValue::Bool(_) => (Some("bool".to_string()), None),
+            FactArgValue::Path(p) => {
+                let ty = if let Some(rest) = p.strip_prefix("row.").or_else(|| p.strip_prefix("item.")) {
+                    let f = rest.split('.').next().unwrap_or(rest);
+                    elem_struct_fields
+                        .and_then(|ef| ef.get(f))
+                        .and_then(Json::as_str)
+                        .map(String::from)
+                } else if let Ok((Some(vc), local_path)) = scope.resolve_view(p) {
+                    lookup_view_field_type(vc.ctx_json, local_path).map(String::from)
+                } else {
+                    None
+                };
+                (ty, None)
+            }
+        };
+        provided.insert(field_name, resolved);
     }
     for (param_name, expected_ty) in expected_fields {
         let is_opt = expected_ty.trim().ends_with('?');
@@ -1025,18 +1058,37 @@ fn check_signal_payload(
                     ),
                 ));
             }
-            Some(Some(actual_ty)) if !payload_types_compatible(actual_ty, expected_ty) => {
-                diags.push(Diagnostic::err_id(
-                    "RAIL-SIGNAL-PAYLOAD-MISMATCH",
-                    call.span.line,
-                    target_comp,
-                    Some(param_name.clone()),
-                    format!("mount:{target_comp}:signal:{signal_name}:type_mismatch:{param_name}"),
-                    format!(
-                        "signal '{signal_name}' -> fact '{}' parameter '{param_name}' type mismatch: UI provides '{actual_ty}', machine expects '{expected_ty}'",
-                        call.fact
-                    ),
-                ));
+            Some((Some(actual_ty), str_lit)) => {
+                if let Some(lit) = str_lit
+                    && let Some(tags) = resolve_type_tags(fact_ctx.ctx_json, expected_ty)
+                {
+                    if !tags.iter().any(|t| t == lit) {
+                        diags.push(Diagnostic::err_id(
+                            "RAIL-SIGNAL-PAYLOAD-MISMATCH",
+                            call.span.line,
+                            target_comp,
+                            Some(param_name.clone()),
+                            format!("mount:{target_comp}:signal:{signal_name}:bad_variant:{param_name}:{lit}"),
+                            format!(
+                                "signal '{signal_name}' -> fact '{}' parameter '{param_name}' literal \"{lit}\" is not a valid variant of '{expected_ty}'{}",
+                                call.fact,
+                                format_available_list(&tags)
+                            ),
+                        ));
+                    }
+                } else if !payload_types_compatible(actual_ty, expected_ty) {
+                    diags.push(Diagnostic::err_id(
+                        "RAIL-SIGNAL-PAYLOAD-MISMATCH",
+                        call.span.line,
+                        target_comp,
+                        Some(param_name.clone()),
+                        format!("mount:{target_comp}:signal:{signal_name}:type_mismatch:{param_name}"),
+                        format!(
+                            "signal '{signal_name}' -> fact '{}' parameter '{param_name}' type mismatch: UI provides '{actual_ty}', machine expects '{expected_ty}'",
+                            call.fact
+                        ),
+                    ));
+                }
             }
             _ => {}
         }
@@ -1380,17 +1432,19 @@ fn check_mount_block(
                     Ok((None, _)) => {}
                 }
                 for arg in &call.args {
-                    if arg.starts_with("row.") || arg.starts_with("item.") {
-                        diags.push(Diagnostic::err_id(
-                            "RAIL-MOUNT-ARG",
-                            call.span.line,
-                            &mb.component,
-                            Some(arg.clone()),
-                            format!("mount:{}:arg:{arg}", mb.component),
-                            format!("row/item argument '{arg}' is only valid inside an `each` block"),
-                        ));
-                    } else {
-                        let _ = check_scoped_view_path(&scope, &mb.component, arg, call.span, diags);
+                    if let FactArgValue::Path(p) = &arg.value {
+                        if p.starts_with("row.") || p.starts_with("item.") {
+                            diags.push(Diagnostic::err_id(
+                                "RAIL-MOUNT-ARG",
+                                call.span.line,
+                                &mb.component,
+                                Some(p.clone()),
+                                format!("mount:{}:arg:{p}", mb.component),
+                                format!("row/item argument '{p}' is only valid inside an `each` block"),
+                            ));
+                        } else {
+                            let _ = check_scoped_view_path(&scope, &mb.component, p, call.span, diags);
+                        }
                     }
                 }
             }
@@ -1581,7 +1635,9 @@ fn check_mount_block(
                             Ok((None, _)) => {}
                         }
                         for arg in &s.call.args {
-                            check_item_path(&scope, &arm.target, elem_struct_fields, arg, s.call.span, diags);
+                            if let FactArgValue::Path(p) = &arg.value {
+                                check_item_path(&scope, &arm.target, elem_struct_fields, p, s.call.span, diags);
+                            }
                         }
                     }
                     if rail.mode == RailMode::Closed

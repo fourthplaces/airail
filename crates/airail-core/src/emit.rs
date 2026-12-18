@@ -356,6 +356,35 @@ pub fn emit_topology_json(rail: &RailFile, source_text: &str) -> String {
     out
 }
 
+fn emit_fact_arg_json(arg: &FactArg) -> String {
+    match (&arg.name, &arg.value) {
+        (None, FactArgValue::Path(p)) => escape_json(p),
+        (name_opt, val) => {
+            let name_field = match name_opt {
+                Some(n) => format!("\"name\": {}, ", escape_json(n)),
+                None => String::new(),
+            };
+            match val {
+                FactArgValue::Path(p) => {
+                    format!("{{ {name_field}\"kind\": \"path\", \"value\": {} }}", escape_json(p))
+                }
+                FactArgValue::Str(s) => {
+                    format!("{{ {name_field}\"kind\": \"str\", \"value\": {} }}", escape_json(s))
+                }
+                FactArgValue::Int(n) => {
+                    format!("{{ {name_field}\"kind\": \"num\", \"value\": {n} }}")
+                }
+                FactArgValue::Float(f) => {
+                    format!("{{ {name_field}\"kind\": \"num\", \"value\": {f} }}")
+                }
+                FactArgValue::Bool(b) => {
+                    format!("{{ {name_field}\"kind\": \"bool\", \"value\": {b} }}")
+                }
+            }
+        }
+    }
+}
+
 fn emit_mount_json(m: &MountBlock) -> String {
     let mut bindings = Vec::new();
     let mut signals = Vec::new();
@@ -372,7 +401,7 @@ fn emit_mount_json(m: &MountBlock) -> String {
                 ));
             }
             MountItem::Signal { signal, call, always_enabled, .. } => {
-                let args: Vec<String> = call.args.iter().map(|a| escape_json(a)).collect();
+                let args: Vec<String> = call.args.iter().map(emit_fact_arg_json).collect();
                 signals.push(format!(
                     "{{ \"signal\": {}, \"send\": {}, \"args\": [{}], \"auto_disable\": {} }}",
                     escape_json(signal),
@@ -403,7 +432,7 @@ fn emit_mount_json(m: &MountBlock) -> String {
                             .iter()
                             .map(|s| {
                                 let args: Vec<String> =
-                                    s.call.args.iter().map(|a| escape_json(a)).collect();
+                                    s.call.args.iter().map(emit_fact_arg_json).collect();
                                 format!(
                                     "{{ \"signal\": {}, \"send\": {}, \"args\": [{}], \"auto_disable\": {} }}",
                                     escape_json(&s.signal),

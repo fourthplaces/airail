@@ -1245,5 +1245,274 @@ await test('Reviewer Ergonomics & Scaling: --policy modular .rail fragments + ra
   assert.ok(mDiffBad.combined.includes('[WIDENING:reaches]'), mDiffBad.combined);
 });
 
+await test('Choice C Unified Contract + Mothership Polish: unified WidgetContext (renderMode+mountSlot+snapshot), multi-element & transitive child onSignal, named/literal FactCall args across DOM/React/SwiftUI with zero double-firing', () => {
+  const cDir = path.join(tmpDir, 'choice_c');
+  const outDir = path.join(cDir, 'out');
+  fs.mkdirSync(outDir, { recursive: true });
+
+  // 1. .pc with unified widget + insert slot + multi-element signal + transitive child signal + row click!
+  const pcFile = path.join(cDir, 'app.pc');
+  fs.writeFileSync(pcFile, `target html
+
+public component InteractiveMap {
+  prop zoom: number = 12
+  signal panned(x: number, y: number)
+}
+
+public component ModalHeader {
+  signal closeClicked
+  render header bar {
+    button xBtn(type: "button") {
+      on press -> closeClicked
+      text "X"
+    }
+  }
+}
+
+public component ThreadRow {
+  prop title: string = ""
+  signal opened
+  render button rowBtn(type: "button") {
+    on press -> opened
+    span { text title }
+  }
+}
+
+public component WorkspaceView {
+  prop zoom: number = 12
+  signal dismissed
+  signal settingsClicked
+  signal mapPanned(x: number, y: number)
+
+  render div root {
+    ModalHeader {
+      on closeClicked -> dismissed
+    }
+    button cancelBtn(type: "button") {
+      on press -> dismissed
+      text "Cancel"
+    }
+    button settingsBtn(type: "button") {
+      on press -> settingsClicked
+      text "Settings"
+    }
+    div list {
+      slot threads
+    }
+    InteractiveMap map(zoom: zoom) {
+      on panned -> mapPanned
+      insert pin {
+        span pinLabel { text "SF Studio" }
+      }
+    }
+  }
+}
+`);
+
+  const machFile = path.join(cDir, 'hub.machine');
+  fs.writeFileSync(machFile, `context hub (layer: domain) {
+  enum TabKind { chat, canvas, settings }
+  struct ThreadItem { id: string, title: string }
+  struct HubUi { zoom: u64, threads: ThreadItem[] }
+  in closeDialog
+  in selectTab(tab: TabKind)
+  in openThread(threadId: string)
+  in mapMoved(x: u64, y: u64)
+  machine flow {
+    states initial ready {
+      ready {
+        on closeDialog
+        on selectTab
+        on openThread
+        on mapMoved
+      }
+    }
+  }
+  pub view ui: HubUi reads flow
+}
+`);
+
+  const railFile = path.join(cDir, 'hub.rail');
+  fs.writeFileSync(railFile, `rail hub_app (version: v1, host: "mothership/v1", mode: closed) {
+  mount WorkspaceView to hub.flow {
+    zoom <- ui.zoom
+    on dismissed -> closeDialog
+    on settingsClicked -> selectTab(tab: "settings")
+    on mapPanned -> mapMoved
+    each threads <- ui.threads (key: id) as ThreadRow {
+      title <- row.title
+      on opened -> openThread(threadId: row.id)
+    }
+  }
+}
+`);
+
+  // 2. Manifests -> rail check -> rail build -> dotwork rail-mounts --target all
+  const uiManifest = path.join(outDir, 'ui.manifest.v1.json');
+  const uiRes = run(BINS.dotwork, ['ui-manifest', pcFile]);
+  assert.equal(uiRes.code, 0, uiRes.combined);
+  fs.writeFileSync(uiManifest, uiRes.stdout);
+  const mRes = run(BINS.machine, ['inspect', '--json', '--out', outDir, machFile]);
+  assert.equal(mRes.code, 0, mRes.combined);
+  const chk = run(BINS.rail, ['check', railFile, '--ui', uiManifest, '--machine', path.join(outDir, 'hub.manifest.v1.json')]);
+  assert.equal(chk.code, 0, chk.combined);
+  const bld = run(BINS.rail, ['build', railFile, '--ui', uiManifest, '--machine', path.join(outDir, 'hub.manifest.v1.json'), '--out', outDir]);
+  assert.equal(bld.code, 0, bld.combined);
+
+  // Re-export live @dotwork/pc-dom so Node executes generated Direct-DOM code directly
+  const pcDomSrcUrl = pathToFileURL(path.join(FOURTHPLACES, 'dotwork/libs/pc-dom/src/index.ts')).href;
+  fs.writeFileSync(path.join(outDir, 'pc-dom.mjs'), `export * from ${JSON.stringify(pcDomSrcUrl)};\n`);
+
+  const rm = run(BINS.dotwork, [
+    'rail-mounts', path.join(outDir, 'topology.v1.json'),
+    '--pc', pcFile, '--target', 'all', '--runtime', './pc-dom.mjs', '--out', outDir,
+  ]);
+  assert.equal(rm.code, 0, rm.combined);
+
+  // 3. LIVE Direct-DOM execution verifying:
+  //    - Unified WidgetContext (renderMode='canvas', mountSlot projects 'SF Studio', emit fires mapMoved)
+  //    - Multi-element + transitive child signal (`X` inside ModalHeader AND `Cancel` both fire closeDialog!)
+  //    - Named literal arg (`settingsBtn` fires selectTab({ tab: 'settings' }))
+  //    - Named path arg on row (`rowBtn` fires openThread({ threadId: 't1' }) ONCE — zero double-firing!)
+  const runner = path.join(outDir, 'run_choice_c.mjs');
+  fs.writeFileSync(runner, `
+import assert from 'node:assert/strict';
+class NodeShim {
+  constructor() { this.parentNode = null; this.childNodes = []; this.listeners = new Map(); this.nodeType = 1; }
+  get firstChild() { return this.childNodes[0] ?? null; }
+  get nextSibling() { if (!this.parentNode) return null; const i = this.parentNode.childNodes.indexOf(this); return this.parentNode.childNodes[i + 1] ?? null; }
+  appendChild(c) {
+    if (c.nodeType === 11) { for (const k of [...c.childNodes]) this.appendChild(k); return c; }
+    if (c.parentNode) c.parentNode.removeChild(c);
+    c.parentNode = this; this.childNodes.push(c); return c;
+  }
+  insertBefore(c, r) {
+    if (!r) return this.appendChild(c);
+    if (c.nodeType === 11) { for (const k of [...c.childNodes]) this.insertBefore(k, r); return c; }
+    if (c.parentNode) c.parentNode.removeChild(c);
+    const i = this.childNodes.indexOf(r); c.parentNode = this; this.childNodes.splice(i, 0, c); return c;
+  }
+  removeChild(c) { const i = this.childNodes.indexOf(c); if (i >= 0) { this.childNodes.splice(i, 1); c.parentNode = null; } return c; }
+  remove() { if (this.parentNode) this.parentNode.removeChild(this); }
+  addEventListener(t, fn) { if (!this.listeners.has(t)) this.listeners.set(t, new Set()); this.listeners.get(t).add(fn); }
+  removeEventListener(t, fn) { this.listeners.get(t)?.delete(fn); }
+  dispatchEvent(ev) {
+    const p = []; let cur = this; while (cur) { p.push(cur); cur = cur.parentNode; }
+    ev.target = ev.target ?? this; ev.composedPath = () => p; ev.preventDefault = () => {};
+    for (const n of p) for (const fn of [...(n.listeners.get(ev.type) ?? [])]) fn(ev);
+  }
+  cloneNode(d) { const c = new NodeShim(); if (d) for (const k of this.childNodes) c.appendChild(k.cloneNode(true)); return c; }
+}
+class TextShim extends NodeShim { constructor(s) { super(); this.data = s; this.nodeType = 3; } get textContent() { return this.data; } cloneNode() { return new TextShim(this.data); } }
+class CommentShim extends NodeShim { constructor(s) { super(); this.data = s; this.nodeType = 8; } cloneNode() { return new CommentShim(this.data); } }
+class FragShim extends NodeShim { constructor() { super(); this.nodeType = 11; } cloneNode(d) { const f = new FragShim(); if (d) for (const k of this.childNodes) f.appendChild(k.cloneNode(true)); return f; } }
+class ElShim extends NodeShim {
+  constructor(tag) { super(); this.tagName = tag.toUpperCase(); this.attrs = new Map(); this.style = {}; this.className = ''; this.disabled = false; }
+  setAttribute(k, v) { this.attrs.set(k, String(v)); if (k === 'class') this.className = String(v); }
+  getAttribute(k) { return this.attrs.get(k) ?? null; }
+  hasAttribute(k) { return this.attrs.has(k); }
+  removeAttribute(k) { this.attrs.delete(k); }
+  cloneNode(d) { const c = new ElShim(this.tagName); c.className = this.className; for (const [k, v] of this.attrs) c.attrs.set(k, v); if (d) for (const k of this.childNodes) c.appendChild(k.cloneNode(true)); return c; }
+  get textContent() { return this.childNodes.map((c) => c.textContent ?? '').join(''); }
+  set innerHTML(html) {
+    this.childNodes = []; const stack = [this];
+    const re = /<!--([\\s\\S]*?)-->|<\\/([a-zA-Z0-9-]+)>|<([a-zA-Z0-9-]+)([^>]*?)(\\/?)>|([^<]+)/g;
+    let m; while ((m = re.exec(html))) {
+      const parent = stack[stack.length - 1];
+      if (m[1] !== undefined) parent.appendChild(new CommentShim(m[1]));
+      else if (m[2]) { if (stack.length > 1) stack.pop(); }
+      else if (m[3]) {
+        const el = new ElShim(m[3]); const ar = /([a-zA-Z0-9_:-]+)(?:="([^"]*)")?/g; let am;
+        while ((am = ar.exec(m[4] || ''))) el.setAttribute(am[1], am[2] ?? '');
+        parent.appendChild(el);
+        if (!m[5] && !/^(input|br|hr|img|meta|link)$/i.test(m[3])) stack.push(el);
+      } else if (m[6]) parent.appendChild(new TextShim(m[6]));
+    }
+  }
+}
+globalThis.Element = ElShim; globalThis.HTMLElement = ElShim;
+globalThis.document = {
+  head: new ElShim('head'),
+  createElement(tag) { const el = new ElShim(tag); if (tag === 'template') { el.content = new FragShim(); Object.defineProperty(el, 'innerHTML', { set(v) { el.content.childNodes = []; const tmp = new ElShim('div'); tmp.innerHTML = v; for (const c of [...tmp.childNodes]) el.content.appendChild(c); } }); } return el; },
+  createDocumentFragment: () => new FragShim(), createTextNode: (t) => new TextShim(t), createComment: (t) => new CommentShim(t),
+  addEventListener() {}, removeEventListener() {},
+};
+
+const { registerTargetAdapter, adaptBackingComponent } = await import('./pc-dom.mjs');
+const { mountWorkspaceView } = await import('./hub_app.metal.mjs');
+
+let observedMode = null;
+let widgetEmit = null;
+registerTargetAdapter('host:InteractiveMap', adaptBackingComponent((ctx, _props) => {
+  observedMode = ctx.renderMode;
+  widgetEmit = ctx.emit;
+  const pinOutlet = new ElShim('div');
+  ctx.el.appendChild(pinOutlet);
+  const disposePin = ctx.mountSlot('pin', pinOutlet);
+  return { unmount() { disposePin(); } };
+}));
+
+const dispatched = [];
+const ctx = {
+  views: { ui: () => ({ zoom: 14, threads: [{ id: 't1', title: 'Alpha Thread' }] }) },
+  subscribeView() { return () => {}; },
+  dispatch(fact, payload) { dispatched.push({ fact, payload }); },
+  canAccept() { return true; },
+  getStateEpoch() { return 1; },
+};
+
+const host = new ElShim('div');
+const app = mountWorkspaceView(host, ctx, { injectCss: false, renderMode: 'canvas' });
+
+assert.equal(observedMode, 'canvas', 'renderMode flowed through rail mount into widget');
+assert.ok(host.textContent.includes('SF Studio'), 'widget insert pin slot projected cleanly');
+
+function findBtn(node, label) {
+  if (node.tagName === 'BUTTON' && node.textContent.trim() === label) return node;
+  for (const c of node.childNodes) { const r = findBtn(c, label); if (r) return r; }
+  return null;
+}
+
+// 1. Transitive child signal: X inside ModalHeader -> dismissed -> closeDialog
+findBtn(host, 'X').dispatchEvent({ type: 'click' });
+// 2. Multi-element same signal: Cancel button -> dismissed -> closeDialog
+findBtn(host, 'Cancel').dispatchEvent({ type: 'click' });
+// 3. Named literal arg: Settings button -> selectTab({ tab: 'settings' })
+findBtn(host, 'Settings').dispatchEvent({ type: 'click' });
+// 4. Named path arg on row (delegated ONLY, zero double-firing!): Alpha Thread -> openThread({ threadId: 't1' })
+findBtn(host, 'Alpha Thread').dispatchEvent({ type: 'click' });
+// 5. Widget signal emit: panned -> mapPanned -> mapMoved
+widgetEmit('panned', { x: 10, y: 20 });
+
+assert.deepEqual(dispatched, [
+  { fact: 'closeDialog', payload: {} },
+  { fact: 'closeDialog', payload: {} },
+  { fact: 'selectTab', payload: { tab: 'settings' } },
+  { fact: 'openThread', payload: { threadId: 't1' } },
+  { fact: 'mapMoved', payload: { x: 10, y: 20 } },
+]);
+app.destroy();
+`);
+  const live = run('node', [runner]);
+  assert.equal(live.code, 0, live.combined);
+
+  // 4. Verify React & SwiftUI targets also emit named literal & path args cleanly!
+  const reactSrc = fs.readFileSync(path.join(outDir, 'hub_app.mounts.tsx'), 'utf8');
+  assert.ok(reactSrc.includes('send("selectTab", { tab: "settings" })'), reactSrc);
+  assert.ok(reactSrc.includes('send("openThread", { threadId: row?.id })'), reactSrc);
+  const tscBin = path.join(FOURTHPLACES, 'dotwork/node_modules/.bin/tsc');
+  const uiMods = path.join(FOURTHPLACES, 'dotwork/libs/ui/node_modules');
+  const tscRes = run(tscBin, [
+    '--noEmit', '--strict', '--jsx', 'react', '--esModuleInterop', '--moduleResolution', 'node',
+    '--target', 'ES2022', '--skipLibCheck', '--baseUrl', uiMods, '--typeRoots', path.join(uiMods, '@types'),
+    path.join(outDir, 'hub_app.mounts.tsx'),
+  ]);
+  assert.equal(tscRes.code, 0, tscRes.combined);
+
+  const swiftSrc = fs.readFileSync(path.join(outDir, 'hub_app.mounts.swift'), 'utf8');
+  assert.ok(swiftSrc.includes('store.send(.selectTab(tab: "settings"))'), swiftSrc);
+  assert.ok(swiftSrc.includes('store.send(.openThread(threadId: row.id))'), swiftSrc);
+});
+
 fs.rmSync(tmpDir, { recursive: true, force: true });
 console.log(`\nALL ${passed}/${passed} CROSS-TOOL CONFORMANCE & NEGATIVE-FIXTURE TESTS PASSED!`);

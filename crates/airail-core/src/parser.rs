@@ -674,8 +674,45 @@ impl Parser {
         if matches!(self.peek().kind, TokKind::LParen) {
             self.bump();
             while !matches!(self.peek().kind, TokKind::RParen | TokKind::Eof) {
-                let arg = self.parse_path_string()?;
-                args.push(arg);
+                if matches!(self.peek().kind, TokKind::Ident(_))
+                    && matches!(self.peek_at(1).kind, TokKind::Colon)
+                {
+                    let (arg_name, _) = self.expect_ident()?;
+                    self.expect_tok(TokKind::Colon)?;
+                    let value = match self.peek().kind.clone() {
+                        TokKind::Str(s) => {
+                            self.bump();
+                            FactArgValue::Str(s)
+                        }
+                        TokKind::Int(n) => {
+                            self.bump();
+                            FactArgValue::Int(n)
+                        }
+                        TokKind::Float(f) => {
+                            self.bump();
+                            FactArgValue::Float(f)
+                        }
+                        TokKind::Ident(ref b)
+                            if (b == "true" || b == "false")
+                                && !matches!(self.peek_at(1).kind, TokKind::Dot) =>
+                        {
+                            let bv = b == "true";
+                            self.bump();
+                            FactArgValue::Bool(bv)
+                        }
+                        _ => FactArgValue::Path(self.parse_path_string()?),
+                    };
+                    args.push(FactArg {
+                        name: Some(arg_name),
+                        value,
+                    });
+                } else {
+                    let arg = self.parse_path_string()?;
+                    args.push(FactArg {
+                        name: None,
+                        value: FactArgValue::Path(arg),
+                    });
+                }
                 self.eat_comma();
             }
             self.expect_tok(TokKind::RParen)?;

@@ -333,9 +333,24 @@ pub struct MountBlock {
 }
 
 #[derive(Debug, Clone, PartialEq)]
+pub enum FactArgValue {
+    Path(String),
+    Str(String),
+    Int(i64),
+    Float(f64),
+    Bool(bool),
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct FactArg {
+    pub name: Option<String>,
+    pub value: FactArgValue,
+}
+
+#[derive(Debug, Clone, PartialEq)]
 pub struct FactCall {
     pub fact: String,
-    pub args: Vec<String>,
+    pub args: Vec<FactArg>,
     pub span: Span,
 }
 

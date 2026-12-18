@@ -1072,3 +1072,93 @@ rail demo (version: v1, host: "mothership/v1", mode: closed) {
     assert!(wide_card.contains("evil.example.com"), "{wide_card}");
     assert!(wide_card.contains("`- mount HomeView`"), "{wide_card}");
 }
+
+#[test]
+fn named_and_literal_fact_args_typecheck_and_emit_typed_topology() {
+    let ui = json::parse_json(r#"{
+      "schema": "ui.manifest.v1",
+      "components": {
+        "NavShell": {
+          "ports": {
+            "items": { "kind": "slot" },
+            "settingsClicked": { "kind": "signal", "event": "press", "params": {}, "required": true },
+            "pinToggled": { "kind": "signal", "event": "press", "params": {}, "required": true }
+          }
+        },
+        "ThreadRow": {
+          "ports": {
+            "title": { "kind": "prop" },
+            "opened": { "kind": "signal", "event": "press", "params": {}, "required": true }
+          }
+        }
+      }
+    }"#).unwrap();
+    let mach = json::parse_json(r#"{
+      "schema": "machine.manifest.v1",
+      "context": "hub",
+      "types": {
+        "TabKind": { "kind": "enum", "variants": ["chat", "canvas", "settings"] },
+        "ThreadItem": { "kind": "struct", "fields": { "id": "string", "title": "string" } }
+      },
+      "in_facts": [
+        { "name": "selectTab", "fields": { "tab": "TabKind" } },
+        { "name": "setPinned", "fields": { "pinned": "bool", "limit": "u64" } },
+        { "name": "openThread", "fields": { "threadId": "string" } }
+      ],
+      "machines": { "flow": { "states": ["ready"] } },
+      "views": {
+        "ui": { "pub": true, "type": "HubUi", "fields": { "threads": "ThreadItem[]" } }
+      }
+    }"#).unwrap();
+    let ctx = checker::CheckContext {
+        ui_manifests: vec![ui],
+        machine_manifests: vec![mach],
+        host_schema: None,
+        workspace_evidence: None,
+    };
+
+    let good_src = r#"
+rail nav_mounts (version: v1, host: "mothership/v1", mode: closed) {
+  mount NavShell to hub.flow {
+    on settingsClicked -> selectTab(tab: "settings")
+    on pinToggled -> setPinned(pinned: true, limit: 25)
+    each items <- ui.threads (key: id) as ThreadRow {
+      title <- row.title
+      on opened -> openThread(threadId: row.id)
+    }
+  }
+}
+"#;
+    let rail = parser::parse_rail(good_src).expect("named/literal args should parse");
+    let rep = checker::check_rail(&rail, &ctx);
+    assert_eq!(rep.outcome, checker::CheckOutcome::Pass, "{:?}", rep.diagnostics);
+
+    // Emitted topology.v1.json preserves structured typed args
+    let topo = emit::emit_topology_json(&rail, good_src);
+    assert!(topo.contains("\"name\": \"tab\", \"kind\": \"str\", \"value\": \"settings\""), "{topo}");
+    assert!(topo.contains("\"name\": \"pinned\", \"kind\": \"bool\", \"value\": true"), "{topo}");
+    assert!(topo.contains("\"name\": \"limit\", \"kind\": \"num\", \"value\": 25"), "{topo}");
+    assert!(topo.contains("\"name\": \"threadId\", \"kind\": \"path\", \"value\": \"row.id\""), "{topo}");
+
+    // Invalid enum variant literal is rejected at compile time with available variants!
+    let bad_var = good_src.replace("\"settings\"", "\"bogus\"");
+    let rep_bv = checker::check_rail(&parser::parse_rail(&bad_var).unwrap(), &ctx);
+    assert!(
+        rep_bv.diagnostics.iter().any(|d| d.code == "RAIL-SIGNAL-PAYLOAD-MISMATCH"
+            && d.message.contains("bogus")
+            && d.message.contains("available: [chat, canvas, settings]")),
+        "{:?}",
+        rep_bv.diagnostics
+    );
+
+    // Unknown named parameter is rejected with available params!
+    let bad_param = good_src.replace("threadId: row.id", "badId: row.id");
+    let rep_bp = checker::check_rail(&parser::parse_rail(&bad_param).unwrap(), &ctx);
+    assert!(
+        rep_bp.diagnostics.iter().any(|d| d.code == "RAIL-SIGNAL-PAYLOAD-MISMATCH"
+            && d.message.contains("unknown parameter 'badId'")
+            && d.message.contains("available: [threadId]")),
+        "{:?}",
+        rep_bp.diagnostics
+    );
+}
