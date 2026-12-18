@@ -10,6 +10,7 @@
 //!   3 = INCOMPLETE (required evidence unavailable in closed/ratchet mode)
 
 use airail_core::{baseline, checker, diff, emit, json, parser, view, workspace};
+use std::collections::{BTreeMap, BTreeSet};
 use std::env;
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -42,14 +43,257 @@ fn print_usage() {
     eprintln!(
         "Air Rail (`rail`) v0.2\n\
 Usage:\n\
-  rail check    <file.rail> [--ui <ui.manifest.json>...] [--machine <machine.manifest.json>...] [--host-schema <host.schema.json>] [--workspace <cargo_dir> | --evidence <workspace.evidence.v1.json>] [--baseline <rail.baseline.json>] [--base-baseline <base.json> | --git-base-baseline <ref:path>]\n\
+  rail check    <file.rail> [--ui <ui.manifest.json>...] [--machine <machine.manifest.json>...] [--host-schema <host.schema.json>] [--workspace <dir>...] [--evidence <workspace.evidence.v1.json>...] [--baseline <rail.baseline.json>] [--git-base <ref> | --base-baseline <base.json> | --git-base-baseline <ref:path>]\n\
   rail view     <file.rail>\n\
   rail plan     <file.rail> --out <topology.v1.json>\n\
   rail build    <file.rail> --out <dir> [--ui ...] [--machine ...] [--host-schema ...] [--workspace ... | --evidence ...]\n\
-  rail diff     --git-base <ref:path> <file.rail> | rail diff <base.rail> <head.rail>\n\
+  rail diff     <file.rail> --git-base <ref[:path]> | rail diff --git-base <ref[:path]> <file.rail> | rail diff <base.rail> <head.rail>\n\
   rail baseline init  <file.rail> [check flags...] --out <rail.baseline.json>\n\
   rail baseline prune <file.rail> [check flags...] --baseline <rail.baseline.json>"
     );
+}
+
+/// Resolve a file path cleanly relative to the enclosing git repo root (or CWD if not in git).
+fn repo_relative_path(path: &Path) -> Option<String> {
+    let abs = fs::canonicalize(path).ok().unwrap_or_else(|| {
+        if path.is_absolute() {
+            path.to_path_buf()
+        } else {
+            env::current_dir().map(|c| c.join(path)).unwrap_or_else(|_| path.to_path_buf())
+        }
+    });
+    let search_dir = abs.parent().unwrap_or_else(|| Path::new("."));
+    if let Ok(out) = Command::new("git")
+        .args(["rev-parse", "--show-toplevel"])
+        .current_dir(search_dir)
+        .output()
+        && out.status.success()
+    {
+        let root_str = String::from_utf8_lossy(&out.stdout).trim().to_string();
+        if let Ok(canon_root) = fs::canonicalize(&root_str)
+            && let Ok(rel) = abs.strip_prefix(&canon_root)
+        {
+            let s = rel.to_string_lossy().replace('\\', "/");
+            if !s.is_empty() && !s.starts_with('/') && !s.contains("..") {
+                return Some(s);
+            }
+        }
+    }
+    if let Ok(cwd) = env::current_dir().and_then(fs::canonicalize)
+        && let Ok(rel) = abs.strip_prefix(&cwd)
+    {
+        let s = rel.to_string_lossy().replace('\\', "/");
+        if !s.is_empty() && !s.starts_with('/') && !s.contains("..") {
+            return Some(s);
+        }
+    }
+    let raw = path.to_string_lossy().replace('\\', "/");
+    let trimmed = raw.trim_start_matches("./");
+    if !trimmed.is_empty() && !trimmed.starts_with('/') && !trimmed.contains("..") {
+        Some(trimmed.to_string())
+    } else {
+        None
+    }
+}
+
+fn git_show_file(spec: &str, context_dir: Option<&Path>) -> Result<String, String> {
+    let mut cmd = Command::new("git");
+    cmd.args(["show", spec]);
+    if let Some(d) = context_dir
+        && !d.as_os_str().is_empty()
+    {
+        cmd.current_dir(d);
+    }
+    let output = cmd
+        .output()
+        .map_err(|e| format!("failed to invoke git show '{spec}': {e}"))?;
+    if !output.status.success() {
+        return Err(format!(
+            "git show '{spec}' failed: {}",
+            String::from_utf8_lossy(&output.stderr).trim()
+        ));
+    }
+    Ok(String::from_utf8_lossy(&output.stdout).into_owned())
+}
+
+fn expand_ts_workspace_globs(ws_dir: &Path, patterns: &[String]) -> Vec<PathBuf> {
+    let mut pkg_dirs: BTreeSet<PathBuf> = BTreeSet::new();
+    for raw in patterns {
+        let pat = raw.trim().trim_matches('"').trim_matches('\'').trim_end_matches('/');
+        if pat.is_empty() || pat.starts_with('!') {
+            continue;
+        }
+        if let Some(prefix) = pat.strip_suffix("/*") {
+            let base = ws_dir.join(prefix);
+            if let Ok(entries) = fs::read_dir(&base) {
+                for ent in entries.flatten() {
+                    let p = ent.path();
+                    if p.is_dir() && p.join("package.json").is_file() {
+                        pkg_dirs.insert(p);
+                    }
+                }
+            }
+        } else {
+            let p = ws_dir.join(pat);
+            if p.is_dir() && p.join("package.json").is_file() {
+                pkg_dirs.insert(p);
+            }
+        }
+    }
+    pkg_dirs.into_iter().collect()
+}
+
+fn parse_pnpm_workspace_yaml(raw: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut in_packages = false;
+    for line in raw.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() || trimmed.starts_with('#') {
+            continue;
+        }
+        if trimmed == "packages:" {
+            in_packages = true;
+            continue;
+        }
+        if !line.starts_with(' ') && !line.starts_with('\t') && !trimmed.starts_with('-') {
+            in_packages = false;
+            continue;
+        }
+        if in_packages && let Some(item) = trimmed.strip_prefix('-') {
+            let clean = item.trim().trim_matches('"').trim_matches('\'').to_string();
+            if !clean.is_empty() {
+                out.push(clean);
+            }
+        }
+    }
+    out
+}
+
+/// Pure-Rust TypeScript/pnpm/npm workspace evidence scanner (zero Node dependency).
+fn collect_ts_workspace_evidence(ws_dir: &Path) -> Option<json::Json> {
+    let mut patterns: Vec<String> = Vec::new();
+    let pnpm_yaml = ws_dir.join("pnpm-workspace.yaml");
+    if pnpm_yaml.is_file()
+        && let Ok(raw) = fs::read_to_string(&pnpm_yaml)
+    {
+        patterns.extend(parse_pnpm_workspace_yaml(&raw));
+    }
+    let root_pkg = ws_dir.join("package.json");
+    if patterns.is_empty() && root_pkg.is_file()
+        && let Ok(raw) = fs::read_to_string(&root_pkg)
+        && let Ok(j) = json::parse_json(&raw)
+    {
+        if let Some(ws_arr) = j.get("workspaces").and_then(json::Json::as_arr) {
+            for item in ws_arr {
+                if let Some(s) = item.as_str() {
+                    patterns.push(s.to_string());
+                }
+            }
+        } else if let Some(pkgs) = j
+            .get("workspaces")
+            .and_then(|w| w.get("packages"))
+            .and_then(json::Json::as_arr)
+        {
+            for item in pkgs {
+                if let Some(s) = item.as_str() {
+                    patterns.push(s.to_string());
+                }
+            }
+        }
+    }
+    if patterns.is_empty() {
+        return None;
+    }
+
+    let pkg_dirs = expand_ts_workspace_globs(ws_dir, &patterns);
+    if pkg_dirs.is_empty() {
+        return None;
+    }
+
+    let mut parsed_pkgs: Vec<(String, String, Vec<String>, Vec<String>)> = Vec::new();
+    let mut internal_names: BTreeSet<String> = BTreeSet::new();
+    for dir in &pkg_dirs {
+        let Ok(raw) = fs::read_to_string(dir.join("package.json")) else {
+            continue;
+        };
+        let Ok(j) = json::parse_json(&raw) else {
+            continue;
+        };
+        let rel = dir
+            .strip_prefix(ws_dir)
+            .unwrap_or(dir)
+            .to_string_lossy()
+            .replace('\\', "/");
+        let name = j
+            .get("name")
+            .and_then(json::Json::as_str)
+            .map(String::from)
+            .unwrap_or_else(|| rel.clone());
+        internal_names.insert(name.clone());
+        let deps: Vec<String> = j
+            .get("dependencies")
+            .and_then(json::Json::as_obj)
+            .map(|m| m.keys().cloned().collect())
+            .unwrap_or_default();
+        let dev_deps: Vec<String> = j
+            .get("devDependencies")
+            .and_then(json::Json::as_obj)
+            .map(|m| m.keys().cloned().collect())
+            .unwrap_or_default();
+        parsed_pkgs.push((name, rel, deps, dev_deps));
+    }
+
+    let mut pkg_objs: Vec<json::Json> = Vec::new();
+    for (name, rel, deps, dev_deps) in parsed_pkgs {
+        let mut prod_internal = Vec::new();
+        let mut dev_internal = Vec::new();
+        let mut external = Vec::new();
+        for d in deps {
+            if internal_names.contains(&d) {
+                prod_internal.push(json::Json::Str(d));
+            } else {
+                external.push(json::Json::Str(d));
+            }
+        }
+        for d in dev_deps {
+            if internal_names.contains(&d) {
+                dev_internal.push(json::Json::Str(d));
+            } else {
+                external.push(json::Json::Str(d));
+            }
+        }
+        let mut obj = BTreeMap::new();
+        obj.insert("name".into(), json::Json::Str(name));
+        obj.insert("path".into(), json::Json::Str(rel));
+        obj.insert("prod_deps".into(), json::Json::Arr(prod_internal));
+        obj.insert("dev_deps".into(), json::Json::Arr(dev_internal));
+        obj.insert("external_deps".into(), json::Json::Arr(external));
+        pkg_objs.push(json::Json::Obj(obj));
+    }
+
+    let mut root = BTreeMap::new();
+    root.insert("schema".into(), json::Json::Str("workspace.evidence.v1".into()));
+    root.insert("ecosystem".into(), json::Json::Str("typescript".into()));
+    root.insert("packages".into(), json::Json::Arr(pkg_objs));
+    Some(json::Json::Obj(root))
+}
+
+fn collect_workspace_evidence(ws_dir: &Path) -> json::Json {
+    let mut combined: Option<json::Json> = None;
+    if ws_dir.join("Cargo.toml").is_file() {
+        let ev = collect_cargo_evidence(ws_dir);
+        combined = Some(workspace::merge_workspace_evidence(combined, ev));
+    }
+    if let Some(ts_ev) = collect_ts_workspace_evidence(ws_dir) {
+        combined = Some(workspace::merge_workspace_evidence(combined, ts_ev));
+    }
+    combined.unwrap_or_else(|| {
+        eprintln!(
+            "rail: '{}' contains neither Cargo.toml nor a pnpm/npm workspace (pnpm-workspace.yaml / package.json workspaces)",
+            ws_dir.display()
+        );
+        process::exit(1);
+    })
 }
 
 fn load_rail(path: &str) -> (airail_core::ast::RailFile, String) {
@@ -112,6 +356,7 @@ struct ParsedCheckArgs {
     baseline_path: Option<PathBuf>,
     base_baseline_path: Option<PathBuf>,
     git_base_baseline: Option<String>,
+    git_base_ref: Option<String>,
     out_path: Option<PathBuf>,
 }
 
@@ -121,6 +366,7 @@ fn parse_check_args(args: &[String], cmd_name: &str) -> ParsedCheckArgs {
     let mut baseline_path: Option<PathBuf> = None;
     let mut base_baseline_path: Option<PathBuf> = None;
     let mut git_base_baseline: Option<String> = None;
+    let mut git_base_ref: Option<String> = None;
     let mut out_path: Option<PathBuf> = None;
     let mut i = 0;
 
@@ -128,10 +374,10 @@ fn parse_check_args(args: &[String], cmd_name: &str) -> ParsedCheckArgs {
         match args[i].as_str() {
             "--workspace" => {
                 let p = args.get(i + 1).unwrap_or_else(|| {
-                    eprintln!("rail {cmd_name}: --workspace requires a Cargo workspace directory");
+                    eprintln!("rail {cmd_name}: --workspace requires a Cargo or TS/pnpm workspace directory");
                     process::exit(2);
                 });
-                let ev = collect_cargo_evidence(Path::new(p));
+                let ev = collect_workspace_evidence(Path::new(p));
                 ctx.workspace_evidence = Some(workspace::merge_workspace_evidence(
                     ctx.workspace_evidence.take(),
                     ev,
@@ -229,6 +475,14 @@ fn parse_check_args(args: &[String], cmd_name: &str) -> ParsedCheckArgs {
                 git_base_baseline = Some(p.clone());
                 i += 2;
             }
+            "--git-base" => {
+                let p = args.get(i + 1).unwrap_or_else(|| {
+                    eprintln!("rail {cmd_name}: --git-base requires a git ref (e.g. origin/main)");
+                    process::exit(2);
+                });
+                git_base_ref = Some(p.clone());
+                i += 2;
+            }
             "--out" => {
                 let p = args.get(i + 1).unwrap_or_else(|| {
                     eprintln!("rail {cmd_name}: --out requires a path");
@@ -259,6 +513,7 @@ fn parse_check_args(args: &[String], cmd_name: &str) -> ParsedCheckArgs {
         baseline_path,
         base_baseline_path,
         git_base_baseline,
+        git_base_ref,
         out_path,
     }
 }
@@ -285,24 +540,22 @@ fn cmd_check(args: &[String]) {
 
     if let Some(b1_path) = &parsed.baseline_path {
         let b1 = load_baseline_file(b1_path);
+        let resolved_git_spec = parsed.git_base_baseline.clone().or_else(|| {
+            parsed.git_base_ref.as_ref().and_then(|git_ref| {
+                if git_ref.contains(':') {
+                    Some(git_ref.clone())
+                } else {
+                    repo_relative_path(b1_path).map(|rel| format!("{git_ref}:{rel}"))
+                }
+            })
+        });
         let b0 = if let Some(b0_path) = &parsed.base_baseline_path {
             Some(load_baseline_file(b0_path))
-        } else if let Some(git_spec) = &parsed.git_base_baseline {
-            let output = Command::new("git")
-                .args(["show", git_spec])
-                .output()
-                .unwrap_or_else(|e| {
-                    eprintln!("rail check: failed to invoke git show '{git_spec}': {e}");
-                    process::exit(1);
-                });
-            if !output.status.success() {
-                eprintln!(
-                    "rail check: git show '{git_spec}' failed: {}",
-                    String::from_utf8_lossy(&output.stderr)
-                );
+        } else if let Some(git_spec) = &resolved_git_spec {
+            let raw = git_show_file(git_spec, b1_path.parent()).unwrap_or_else(|e| {
+                eprintln!("rail check: {e}");
                 process::exit(1);
-            }
-            let raw = String::from_utf8_lossy(&output.stdout);
+            });
             let j = json::parse_json(&raw).unwrap_or_else(|e| {
                 eprintln!("rail check: invalid JSON in git base baseline '{git_spec}': {e}");
                 process::exit(1);
@@ -403,7 +656,11 @@ fn cmd_build(args: &[String]) {
         }
     }
 
-    let trust_toml = match emit::emit_airlock_trust_toml(&rail, &src) {
+    // Seal the source `.rail` path into Airlock's `protected_files` when clean & repo-relative
+    // so an agent cannot widen `.rail` and regenerate `trust.toml` without operator re-signing.
+    let protected_rel = repo_relative_path(Path::new(&parsed.rail_path));
+    let protected_slice: Vec<&str> = protected_rel.iter().map(String::as_str).collect();
+    let trust_toml = match emit::emit_airlock_trust_toml_with_protected(&rail, &src, &protected_slice) {
         Ok(t) => t,
         Err(diags) => {
             for d in &diags {
@@ -428,38 +685,57 @@ fn cmd_build(args: &[String]) {
 }
 
 fn cmd_diff(args: &[String]) {
-    let (base_src, head_path) = if args.first().map(String::as_str) == Some("--git-base") {
-        let git_spec = args.get(1).unwrap_or_else(|| {
-            eprintln!("Usage: rail diff --git-base <ref:path> <head.rail>");
+    let mut git_base: Option<String> = None;
+    let mut positional: Vec<String> = Vec::new();
+    let mut i = 0;
+    while i < args.len() {
+        if args[i] == "--git-base" {
+            let Some(v) = args.get(i + 1) else {
+                eprintln!("Usage: rail diff <head.rail> --git-base <ref[:path]> | rail diff <base.rail> <head.rail>");
+                process::exit(2);
+            };
+            git_base = Some(v.clone());
+            i += 2;
+        } else if args[i] == "--base" {
+            let Some(v) = args.get(i + 1) else {
+                eprintln!("Usage: rail diff <head.rail> --base <base.rail>");
+                process::exit(2);
+            };
+            positional.insert(0, v.clone());
+            i += 2;
+        } else {
+            positional.push(args[i].clone());
+            i += 1;
+        }
+    }
+
+    let (base_src, head_path) = if let Some(git_ref) = git_base {
+        let Some(head) = positional.first() else {
+            eprintln!("Usage: rail diff <head.rail> --git-base <ref[:path]>");
             process::exit(2);
-        });
-        let head = args.get(2).unwrap_or_else(|| {
-            eprintln!("Usage: rail diff --git-base <ref:path> <head.rail>");
-            process::exit(2);
-        });
-        let output = Command::new("git")
-            .args(["show", git_spec])
-            .output()
-            .unwrap_or_else(|e| {
-                eprintln!("rail diff: failed to invoke git show '{git_spec}': {e}");
+        };
+        let git_spec = if git_ref.contains(':') {
+            git_ref
+        } else {
+            let rel = repo_relative_path(Path::new(head)).unwrap_or_else(|| {
+                eprintln!("rail diff: cannot resolve repo-relative path for '{head}'; pass --git-base <ref:path>");
                 process::exit(1);
             });
-        if !output.status.success() {
-            eprintln!(
-                "rail diff: git show '{git_spec}' failed: {}",
-                String::from_utf8_lossy(&output.stderr)
-            );
-            process::exit(1);
-        }
-        (String::from_utf8_lossy(&output.stdout).into_owned(), head.as_str())
-    } else if args.len() >= 2 {
-        let b = fs::read_to_string(&args[0]).unwrap_or_else(|e| {
-            eprintln!("rail diff: failed to read base '{}': {e}", args[0]);
+            format!("{git_ref}:{rel}")
+        };
+        let raw = git_show_file(&git_spec, Path::new(head).parent()).unwrap_or_else(|e| {
+            eprintln!("rail diff: {e}");
             process::exit(1);
         });
-        (b, args[1].as_str())
+        (raw, head.clone())
+    } else if positional.len() >= 2 {
+        let b = fs::read_to_string(&positional[0]).unwrap_or_else(|e| {
+            eprintln!("rail diff: failed to read base '{}': {e}", positional[0]);
+            process::exit(1);
+        });
+        (b, positional[1].clone())
     } else {
-        eprintln!("Usage: rail diff --git-base <ref:path> <head.rail> | rail diff <base.rail> <head.rail>");
+        eprintln!("Usage: rail diff <head.rail> --git-base <ref[:path]> | rail diff <base.rail> <head.rail>");
         process::exit(2);
     };
 
@@ -467,7 +743,7 @@ fn cmd_diff(args: &[String]) {
         eprintln!("rail diff: base parse error: {e}");
         process::exit(1);
     });
-    let (head_rail, _) = load_rail(head_path);
+    let (head_rail, _) = load_rail(&head_path);
     let findings = diff::semantic_diff(&base_rail, &head_rail);
     if findings.is_empty() {
         println!("rail diff: OK (no capability widenings or invariant regressions)");

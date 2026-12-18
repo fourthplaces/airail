@@ -33,6 +33,14 @@ pub fn fnv1a64_hex(input: &str) -> String {
 ///    Airlock's own runtime invariant.
 /// 5. Wildcard egress domains (`*`) fail compilation (`RAIL-POLICY-WILDCARD-DOMAIN`).
 pub fn emit_airlock_trust_toml(rail: &RailFile, source_text: &str) -> Result<String, Vec<Diagnostic>> {
+    emit_airlock_trust_toml_with_protected(rail, source_text, &[])
+}
+
+pub fn emit_airlock_trust_toml_with_protected(
+    rail: &RailFile,
+    source_text: &str,
+    protected_files: &[&str],
+) -> Result<String, Vec<Diagnostic>> {
     let mut diags: Vec<Diagnostic> = Vec::new();
     let mut domains: BTreeSet<String> = BTreeSet::new();
     let mut rw_paths: BTreeSet<String> = BTreeSet::new();
@@ -229,6 +237,10 @@ pub fn emit_airlock_trust_toml(rail: &RailFile, source_text: &str) -> Result<Str
     }
     if private_data {
         out.push_str("private_data = true\n");
+    }
+    if !protected_files.is_empty() {
+        let pf_list: Vec<String> = protected_files.iter().map(|p| escape_json(p)).collect();
+        out.push_str(&format!("protected_files = [{}]\n", pf_list.join(", ")));
     }
     out.push('\n');
 

@@ -50,13 +50,12 @@ rail mothership_core (version: v1, host: "mothership/v1", mode: closed) {
 }
 ```
 
-Merge Cargo + TypeScript workspace evidence in one command (repeatable `--workspace` / `--evidence`):
+Scan Cargo, pnpm/npm, or polyglot Rust + TypeScript workspaces natively in one command:
 
 ```bash
 rail check mothership_core.rail \
   --host-schema examples/hosts/mothership.schema.json \
-  --workspace ./crates \
-  --evidence  ./ts-evidence.json
+  --workspace .
 ```
 
 ### 2. Multi-Context UI ↔ State Wiring (Compiles to Direct-DOM, React & SwiftUI)
@@ -135,8 +134,8 @@ rail baseline prune app.rail --workspace . --baseline rail.baseline.json
 | :--- | :--- | :--- |
 | `rail view <app.rail>` | Render deterministic ASCII schematic of layers, organs, caps, routes, and mounts | `0` ok |
 | `rail check <app.rail> [flags]` | Verify manifests, organs, caps, taint, laws, and optional `--baseline` | `0` PASS · `1` FAIL · `3` INCOMPLETE |
-| `rail diff <head.rail> --base <base.rail>` | Fail-closed semantic authority & guardrail widening ratchet | `0` clean · `1` widened/regressed |
-| `rail build <app.rail> --out <dir>` | Check first, then emit `topology.v1.json` + Airlock `trust.toml` | `0` emitted · `1` FAIL · `3` INCOMPLETE |
+| `rail diff <head.rail> --git-base <ref>` | Fail-closed semantic authority & guardrail widening ratchet (also accepts `--base <file>`) | `0` clean · `1` widened/regressed |
+| `rail build <app.rail> --out <dir>` | Check first, then emit `topology.v1.json` + Airlock `trust.toml` (auto-sealing `<app.rail>` in `protected_files`) | `0` emitted · `1` FAIL · `3` INCOMPLETE |
 | `rail baseline init \| prune <app.rail>` | Initialize or monotonically shrink `rail.baseline.json` | `0` ok · `1` error |
 
 Key flags: `--ui <ui.manifest.v1.json>` (repeatable), `--machine <machine.manifest.v1.json>` (repeatable), `--host-schema <host.schema.json>`, `--workspace <cargo-dir>` (repeatable), `--evidence <workspace.evidence.v1.json>` (repeatable), `--baseline <rail.baseline.json>`.

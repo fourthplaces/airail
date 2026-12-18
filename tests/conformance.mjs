@@ -962,5 +962,90 @@ func _checkType(a: ChatS, b: CompS, c: ConfS) -> some View {
   assert.equal(swiftRes.code, 0, swiftRes.combined);
 });
 
+await test('1-Command CI Ergonomics: native polyglot --workspace (Cargo+pnpm) + --git-base + .rail protected_files + machine inspect --dir + dotwork pc-dom', () => {
+  const ciDir = path.join(tmpDir, 'ci_ergo');
+  const machDir = path.join(ciDir, 'machines');
+  const pkgADir = path.join(ciDir, 'packages/ui');
+  const crateDir = path.join(ciDir, 'crates/core_rs');
+  const pcDir = path.join(ciDir, 'pc');
+  const outDir = path.join(ciDir, 'out');
+  fs.mkdirSync(machDir, { recursive: true });
+  fs.mkdirSync(pkgADir, { recursive: true });
+  fs.mkdirSync(path.join(crateDir, 'src'), { recursive: true });
+  fs.mkdirSync(pcDir, { recursive: true });
+  fs.mkdirSync(outDir, { recursive: true });
+
+  const pkgSharedDir = path.join(ciDir, 'packages/shared');
+  fs.mkdirSync(pkgSharedDir, { recursive: true });
+  // 1. Native polyglot workspace: BOTH Cargo.toml AND pnpm-workspace.yaml in one repo!
+  fs.writeFileSync(path.join(ciDir, 'Cargo.toml'), `[workspace]\nmembers = ["crates/core_rs"]\nresolver = "2"\n`);
+  fs.writeFileSync(path.join(crateDir, 'Cargo.toml'), `[package]\nname = "core_rs"\nversion = "0.1.0"\nedition = "2021"\n`);
+  fs.writeFileSync(path.join(crateDir, 'src/lib.rs'), `pub fn ok() -> bool { true }\n`);
+  fs.writeFileSync(path.join(ciDir, 'pnpm-workspace.yaml'), `packages:\n  - "packages/*"\n`);
+  fs.writeFileSync(path.join(pkgSharedDir, 'package.json'), JSON.stringify({ name: 'shared_ts', version: '0.1.0', dependencies: {} }));
+  fs.writeFileSync(path.join(pkgADir, 'package.json'), JSON.stringify({ name: 'ui_pkg', version: '0.1.0', dependencies: { shared_ts: 'workspace:*' } }));
+
+  const railFile = path.join(ciDir, 'app.rail');
+  fs.writeFileSync(railFile, `rail ci_demo (version: v1, host: "mothership/v1", mode: closed) {
+  layers [domain, app]
+  cap {
+    fs_workspace ws (mode: read, paths: ["./docs"])
+  }
+  organ core_rs   (layer: domain, allow: [])
+  organ shared_ts (layer: domain, allow: [])
+  organ ui_pkg    (layer: app,    allow: [shared_ts])
+}
+`);
+
+  // Initialize a tiny git repo so `--git-base HEAD` and `protected_files = ["app.rail"]` run against real git!
+  assert.equal(run('git', ['init', '-q'], { cwd: ciDir }).code, 0);
+  assert.equal(run('git', ['config', 'user.email', 'ci@dotwork.dev'], { cwd: ciDir }).code, 0);
+  assert.equal(run('git', ['config', 'user.name', 'CI'], { cwd: ciDir }).code, 0);
+  assert.equal(run('git', ['add', 'app.rail'], { cwd: ciDir }).code, 0);
+  assert.equal(run('git', ['commit', '-q', '-m', 'init'], { cwd: ciDir }).code, 0);
+
+  // Single-flag `--workspace .` scans BOTH Cargo.toml and pnpm-workspace.yaml natively!
+  const chk = run(BINS.rail, [
+    'check', 'app.rail',
+    '--host-schema', BINS.mothershipSchema,
+    '--workspace', '.',
+  ], { cwd: ciDir });
+  assert.equal(chk.code, 0, chk.combined);
+  assert.ok(chk.combined.includes('rail check: PASS'), chk.combined);
+
+  // `rail build` automatically seals `protected_files = ["app.rail"]` into trust.toml!
+  const bld = run(BINS.rail, [
+    'build', 'app.rail',
+    '--host-schema', BINS.mothershipSchema,
+    '--workspace', '.',
+    '--out', 'out',
+  ], { cwd: ciDir });
+  assert.equal(bld.code, 0, bld.combined);
+  const trustToml = fs.readFileSync(path.join(outDir, 'trust.toml'), 'utf8');
+  assert.ok(trustToml.includes('protected_files = ["app.rail"]'), trustToml);
+
+  // `rail diff app.rail --git-base HEAD` passes when unchanged, and blocks widening when edited!
+  const diffOk = run(BINS.rail, ['diff', 'app.rail', '--git-base', 'HEAD'], { cwd: ciDir });
+  assert.equal(diffOk.code, 0, diffOk.combined);
+  fs.writeFileSync(railFile, fs.readFileSync(railFile, 'utf8').replace('mode: read', 'mode: rw'));
+  const diffFail = run(BINS.rail, ['diff', 'app.rail', '--git-base', 'HEAD'], { cwd: ciDir });
+  assert.equal(diffFail.code, 1, diffFail.combined);
+  assert.ok(diffFail.combined.includes('changed `mode`'), diffFail.combined);
+
+  // 2. `machine inspect --json --out <dir> --dir <machines>` auto-discovers types.machine + contexts!
+  fs.writeFileSync(path.join(machDir, 'types.machine'), `types shared { struct Ping { ok: bool } }\n`);
+  fs.writeFileSync(path.join(machDir, 'a.machine'), `context alpha (layer: domain) { machine flow { states initial ready { ready {} } } pub view ui: Ping reads flow }\n`);
+  const insp = run(BINS.machine, ['inspect', '--json', '--out', outDir, '--dir', machDir]);
+  assert.equal(insp.code, 0, insp.combined);
+  assert.ok(fs.existsSync(path.join(outDir, 'alpha.manifest.v1.json')), 'missing alpha.manifest.v1.json');
+
+  // 3. Standalone `dotwork pc-dom` compiles .pc -> .pc.dom.ts + .pc.css without .rail!
+  fs.writeFileSync(path.join(pcDir, 'card.pc'), `public component Card { prop title: string = "Hi"; render div root { span { text title } } }\n`);
+  const pcdom = run(BINS.dotwork, ['pc-dom', path.join(pcDir, 'card.pc'), '--out', outDir]);
+  assert.equal(pcdom.code, 0, pcdom.combined);
+  assert.ok(fs.existsSync(path.join(outDir, 'card.pc.dom.ts')), 'missing card.pc.dom.ts');
+  assert.ok(fs.existsSync(path.join(outDir, 'card.pc.css')), 'missing card.pc.css');
+});
+
 fs.rmSync(tmpDir, { recursive: true, force: true });
 console.log(`\nALL ${passed}/${passed} CROSS-TOOL CONFORMANCE & NEGATIVE-FIXTURE TESTS PASSED!`);
