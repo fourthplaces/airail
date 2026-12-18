@@ -1162,3 +1162,109 @@ rail nav_mounts (version: v1, host: "mothership/v1", mode: closed) {
         rep_bp.diagnostics
     );
 }
+
+#[test]
+fn workspace_evidence_catches_phantom_organs_collisions_and_explicit_paths() {
+    // 1. Phantom organ declared in .rail but absent from workspace evidence -> RAIL-WS-MISSING-ORGAN
+    let phantom_src = r#"
+rail clean (version: v1, mode: closed) {
+  layers [base, service]
+  organ a (layer: base, allow: [])
+  organ ghost (layer: service, allow: [])
+}
+"#;
+    let rail = parser::parse_rail(phantom_src).unwrap();
+    let ev = json::parse_json(r#"{
+      "schema": "workspace.evidence.v1",
+      "ecosystem": "cargo",
+      "packages": [
+        { "name": "a", "path": "a", "prod_deps": [], "dev_deps": [], "external_deps": [] }
+      ]
+    }"#).unwrap();
+    let diags = workspace::check_workspace_evidence(&rail, &ev);
+    assert!(
+        diags.iter().any(|d| d.code == "RAIL-WS-MISSING-ORGAN" && d.subject.as_deref() == Some("ghost")),
+        "expected RAIL-WS-MISSING-ORGAN for ghost, got: {diags:?}"
+    );
+
+    // 2. Two workspace packages matching one organ without `path:` -> RAIL-WS-COLLISION
+    let collision_src = r#"
+rail dup (version: v1, mode: closed) {
+  layers [base]
+  organ server (layer: base, allow: [])
+}
+"#;
+    let dup_rail = parser::parse_rail(collision_src).unwrap();
+    let dup_ev = json::parse_json(r#"{
+      "schema": "workspace.evidence.v1",
+      "ecosystem": "polyglot",
+      "packages": [
+        { "name": "server", "path": "apps/a/server", "prod_deps": [], "dev_deps": [], "external_deps": [] },
+        { "name": "server", "path": "packages/b/server", "prod_deps": [], "dev_deps": [], "external_deps": [] }
+      ]
+    }"#).unwrap();
+    let dup_diags = workspace::check_workspace_evidence(&dup_rail, &dup_ev);
+    assert!(
+        dup_diags.iter().any(|d| d.code == "RAIL-WS-COLLISION"),
+        "expected RAIL-WS-COLLISION, got: {dup_diags:?}"
+    );
+
+    // 3. Explicit `path: "..."` disambiguates cleanly with zero errors
+    let explicit_src = r#"
+rail disambig (version: v1, mode: closed) {
+  layers [base]
+  organ app_server (layer: base, path: "apps/a/server", allow: [])
+  organ pkg_server (layer: base, path: "packages/b/server", allow: [])
+}
+"#;
+    let exp_rail = parser::parse_rail(explicit_src).unwrap();
+    let exp_diags = workspace::check_workspace_evidence(&exp_rail, &dup_ev);
+    assert!(exp_diags.is_empty(), "expected clean path disambiguation, got: {exp_diags:?}");
+}
+
+#[test]
+fn host_schema_dep_reaches_enforces_exact_and_prefix_wildcards() {
+    let src = r#"
+rail svc (version: v1, host: "omono/v1", mode: closed) {
+  layers [pure, app]
+  organ domain (layer: pure, allow: [], reaches: [])
+  app organ server (layer: app, allow: [domain], reaches: [model, network, clock])
+}
+"#;
+    let rail = parser::parse_rail(src).unwrap();
+    let host = json::parse_json(r#"{
+      "schema": "host.schema.v1",
+      "host": "omono/v1",
+      "dep_reaches": {
+        "ai-client": "model",
+        "aws-sdk-*": "network",
+        "clock": "clock"
+      }
+    }"#).unwrap();
+    let ev = json::parse_json(r#"{
+      "schema": "workspace.evidence.v1",
+      "ecosystem": "cargo",
+      "packages": [
+        { "name": "domain", "path": "domain", "prod_deps": [], "dev_deps": [], "external_deps": ["ai-client", "aws-sdk-kms"] },
+        { "name": "server", "path": "server", "prod_deps": ["domain"], "dev_deps": [], "external_deps": ["ai-client", "aws-sdk-kms", "clock"] }
+      ]
+    }"#).unwrap();
+    let rep = checker::check_rail(&rail, &checker::CheckContext {
+        host_schema: Some(host),
+        workspace_evidence: Some(ev),
+        ..Default::default()
+    });
+    assert_eq!(rep.outcome, checker::CheckOutcome::Fail);
+    assert!(
+        rep.diagnostics.iter().any(|d| d.code == "RAIL-WS-REACHES-UNDECLARED" && d.message.contains("ai-client") && d.message.contains("model")),
+        "expected ai-client -> model error, got: {:?}", rep.diagnostics
+    );
+    assert!(
+        rep.diagnostics.iter().any(|d| d.code == "RAIL-WS-REACHES-UNDECLARED" && d.message.contains("aws-sdk-kms") && d.message.contains("network")),
+        "expected aws-sdk-kms -> network error, got: {:?}", rep.diagnostics
+    );
+    assert!(
+        !rep.diagnostics.iter().any(|d| d.subject.as_deref() == Some("server")),
+        "server declared model/network/clock and should pass: {:?}", rep.diagnostics
+    );
+}

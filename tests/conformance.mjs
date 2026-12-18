@@ -460,6 +460,7 @@ await test('Polyglot Workspace Evidence: Omono (TypeScript + Rust hybrid) passes
   const evRes = run('node', [
     path.join(AIRAIL_ROOT, 'scripts/ts-workspace-evidence.mjs'),
     path.join(FOURTHPLACES, 'omono'),
+    '--pkg', 'apps/workbench',
     '--cargo', 'apps/omono',
     '--out', omonoEv,
   ]);

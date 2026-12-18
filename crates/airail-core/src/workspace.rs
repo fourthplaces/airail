@@ -63,9 +63,9 @@ pub fn cargo_metadata_to_evidence_json(meta: &Json) -> Result<String, String> {
         .and_then(Json::as_arr)
         .ok_or_else(|| "cargo metadata missing `packages` array".to_string())?;
 
-    // Map package name -> workspace member organ key (from manifest_path dir leaf)
-    let mut pkg_name_to_key: BTreeMap<String, String> = BTreeMap::new();
-    let mut member_pkgs: Vec<(&Json, String, String)> = Vec::new();
+    // Collect workspace members and detect leaf-directory collisions before assigning keys.
+    let mut raw_members: Vec<(&Json, String, String, String)> = Vec::new();
+    let mut leaf_counts: BTreeMap<String, usize> = BTreeMap::new();
 
     for pkg in packages {
         let id = pkg.get("id").and_then(Json::as_str).unwrap_or("");
@@ -85,10 +85,23 @@ pub fn cargo_metadata_to_evidence_json(meta: &Json) -> Result<String, String> {
             dir
         };
         let leaf = rel_path.rsplit('/').next().unwrap_or(name);
-        let key = norm_name(if leaf.is_empty() { name } else { leaf });
-        pkg_name_to_key.insert(name.to_string(), key.clone());
-        pkg_name_to_key.insert(norm_name(name), key.clone());
-        member_pkgs.push((pkg, rel_path.to_string(), key));
+        let leaf_key = norm_name(if leaf.is_empty() { name } else { leaf });
+        *leaf_counts.entry(leaf_key.clone()).or_insert(0) += 1;
+        raw_members.push((pkg, name.to_string(), rel_path.to_string(), leaf_key));
+    }
+
+    // Map package name -> workspace member organ key (disambiguating colliding leaves by rel_path)
+    let mut pkg_name_to_key: BTreeMap<String, String> = BTreeMap::new();
+    let mut member_pkgs: Vec<(&Json, String, String)> = Vec::new();
+    for (pkg, name, rel_path, leaf_key) in raw_members {
+        let key = if leaf_counts.get(&leaf_key).copied().unwrap_or(0) > 1 && !rel_path.is_empty() {
+            norm_name(&rel_path.replace('/', "_"))
+        } else {
+            leaf_key
+        };
+        pkg_name_to_key.insert(name.clone(), key.clone());
+        pkg_name_to_key.insert(norm_name(&name), key.clone());
+        member_pkgs.push((pkg, rel_path, key));
     }
 
     let mut pkg_entries = Vec::new();
@@ -149,8 +162,26 @@ pub fn cargo_metadata_to_evidence_json(meta: &Json) -> Result<String, String> {
     ))
 }
 
+fn norm_rel_path(p: &str) -> String {
+    let mut s = p.trim();
+    while let Some(rest) = s.strip_prefix("./") {
+        s = rest;
+    }
+    s.trim_matches('/').to_string()
+}
+
 /// Verify canonical `workspace.evidence.v1` JSON against a `.rail` file.
 pub fn check_workspace_evidence(rail: &RailFile, ev: &Json) -> Vec<Diagnostic> {
+    check_workspace_evidence_with_host(rail, ev, None)
+}
+
+/// Verify canonical `workspace.evidence.v1` JSON against a `.rail` file, optionally honoring
+/// custom `dep_reaches` mappings from `host.schema.v1`.
+pub fn check_workspace_evidence_with_host(
+    rail: &RailFile,
+    ev: &Json,
+    host_schema: Option<&Json>,
+) -> Vec<Diagnostic> {
     let mut diags = Vec::new();
     let Some(pkgs) = ev.get("packages").and_then(Json::as_arr) else {
         diags.push(Diagnostic::err_id(
@@ -165,19 +196,32 @@ pub fn check_workspace_evidence(rail: &RailFile, ev: &Json) -> Vec<Diagnostic> {
     };
 
     let mut organs_by_norm: BTreeMap<String, &crate::ast::OrganDecl> = BTreeMap::new();
+    let mut organs_by_path: BTreeMap<String, &crate::ast::OrganDecl> = BTreeMap::new();
     for o in &rail.organs {
         organs_by_norm.insert(norm_name(&o.name), o);
+        if let Some(p) = o.path() {
+            let np = norm_rel_path(p);
+            if !np.is_empty() {
+                organs_by_path.insert(np, o);
+            }
+        }
     }
 
-    let mut seen_organs: BTreeSet<String> = BTreeSet::new();
+    // Track matched declared organs -> first matched rel_path (for collision & phantom detection)
+    let mut seen_organs: BTreeMap<String, String> = BTreeMap::new();
 
     for p in pkgs {
         let name = p.get("name").and_then(Json::as_str).unwrap_or("");
         let rel_path = p.get("path").and_then(Json::as_str).unwrap_or(name);
+        let norm_path = norm_rel_path(rel_path);
         let m_key = norm_name(name);
-        seen_organs.insert(m_key.clone());
 
-        let Some(organ) = organs_by_norm.get(&m_key) else {
+        let organ_opt = organs_by_path
+            .get(&norm_path)
+            .copied()
+            .or_else(|| organs_by_norm.get(&m_key).copied());
+
+        let Some(organ) = organ_opt else {
             if rail.mode == RailMode::Closed || rail.mode == RailMode::Ratchet {
                 diags.push(Diagnostic::err_id(
                     "RAIL-WS-UNLISTED",
@@ -195,6 +239,23 @@ pub fn check_workspace_evidence(rail: &RailFile, ev: &Json) -> Vec<Diagnostic> {
             continue;
         };
 
+        let organ_key = norm_name(&organ.name);
+        if let Some(prev_path) = seen_organs.get(&organ_key) {
+            diags.push(Diagnostic::err_id(
+                "RAIL-WS-COLLISION",
+                organ.span.line,
+                &organ.name,
+                Some(rel_path.to_string()),
+                format!("ws:collision:{organ_key}:{rel_path}"),
+                format!(
+                    "organ '{}' matched multiple workspace packages ('{prev_path}' and '{rel_path}'); disambiguate with explicit `path: \"...\"`",
+                    organ.name
+                ),
+            ));
+            continue;
+        }
+        seen_organs.insert(organ_key.clone(), rel_path.to_string());
+
         let prod_allow: BTreeSet<String> = organ.allow().into_iter().map(|s| norm_name(&s)).collect();
         let dev_allow: BTreeSet<String> = organ.dev_allow().into_iter().map(|s| norm_name(&s)).collect();
 
@@ -211,7 +272,7 @@ pub fn check_workspace_evidence(rail: &RailFile, ev: &Json) -> Vec<Diagnostic> {
 
         // 1. Forbidden prod deps & dev_allow leaked into prod
         for dep_key in &prod_deps {
-            if dep_key == &m_key {
+            if dep_key == &organ_key || dep_key == &m_key {
                 continue;
             }
             if dev_allow.contains(dep_key) && !prod_allow.contains(dep_key) {
@@ -242,7 +303,7 @@ pub fn check_workspace_evidence(rail: &RailFile, ev: &Json) -> Vec<Diagnostic> {
 
         // 2. Forbidden dev deps
         for dep_key in &dev_deps {
-            if dep_key == &m_key {
+            if dep_key == &organ_key || dep_key == &m_key {
                 continue;
             }
             if !prod_allow.contains(dep_key) && !dev_allow.contains(dep_key) {
@@ -301,7 +362,7 @@ pub fn check_workspace_evidence(rail: &RailFile, ev: &Json) -> Vec<Diagnostic> {
                 .map(|a| a.iter().filter_map(|v| v.as_str().map(String::from)).collect())
                 .unwrap_or_default();
             for ext in &ext_deps {
-                if let Some(req_cap) = external_dep_required_reach(ext) {
+                if let Some(req_cap) = resolve_dep_required_reach(ext, host_schema) {
                     let satisfied = declared_reaches.contains(req_cap)
                         || (req_cap == "database" && declared_reaches.contains("database_read"));
                     if !satisfied {
@@ -322,7 +383,58 @@ pub fn check_workspace_evidence(rail: &RailFile, ev: &Json) -> Vec<Diagnostic> {
         }
     }
 
+    // 5. Phantom-organ check: every organ declared in `.rail` must exist in workspace evidence
+    if rail.mode == RailMode::Closed || rail.mode == RailMode::Ratchet {
+        for organ in &rail.organs {
+            let key = norm_name(&organ.name);
+            if !seen_organs.contains_key(&key) {
+                diags.push(Diagnostic::err_id(
+                    "RAIL-WS-MISSING-ORGAN",
+                    organ.span.line,
+                    &organ.name,
+                    None,
+                    format!("ws:missing:{key}"),
+                    format!(
+                        "organ '{}' is declared in {}.rail but was not found in workspace evidence ({} mode)",
+                        organ.name,
+                        rail.name,
+                        rail.mode.as_str()
+                    ),
+                ));
+            }
+        }
+    }
+
     diags
+}
+
+/// Resolve an external dependency to its required `.rail` `reaches` capability, checking
+/// optional `host.schema.v1` `dep_reaches` (exact match, then trailing `*` prefix wildcard)
+/// before falling back to built-in defaults.
+pub fn resolve_dep_required_reach<'a>(dep: &str, host_schema: Option<&'a Json>) -> Option<&'a str> {
+    let dep_lower = dep.to_ascii_lowercase();
+    if let Some(map) = host_schema
+        .and_then(|s| s.get("dep_reaches"))
+        .and_then(Json::as_obj)
+    {
+        for (pat, val) in map {
+            let Some(cap) = val.as_str() else { continue };
+            let pat_lower = pat.to_ascii_lowercase();
+            if pat_lower == dep_lower {
+                return Some(cap);
+            }
+        }
+        for (pat, val) in map {
+            let Some(cap) = val.as_str() else { continue };
+            if let Some(prefix) = pat.strip_suffix('*')
+                && !prefix.is_empty()
+                && dep_lower.starts_with(&prefix.to_ascii_lowercase())
+            {
+                return Some(cap);
+            }
+        }
+    }
+    external_dep_required_reach(dep)
 }
 
 /// Maps unmistakable I/O crates/packages to their canonical `.rail` `reaches` authority.

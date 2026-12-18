@@ -152,7 +152,11 @@ pub fn check_rail(rail: &RailFile, ctx: &CheckContext) -> CheckReport {
         diags.extend(policy_diags);
     }
     if let Some(ev) = &ctx.workspace_evidence {
-        diags.extend(crate::workspace::check_workspace_evidence(rail, ev));
+        diags.extend(crate::workspace::check_workspace_evidence_with_host(
+            rail,
+            ev,
+            ctx.host_schema.as_ref(),
+        ));
     }
 
     let has_error = diags.iter().any(|d| d.severity == Severity::Error);

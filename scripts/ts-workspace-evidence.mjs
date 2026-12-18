@@ -17,11 +17,14 @@ import { spawnSync } from 'node:child_process';
 const args = process.argv.slice(2);
 let repoDir = null;
 const cargoDirs = [];
+const extraPkgDirs = [];
 let outPath = null;
 
 for (let i = 0; i < args.length; i++) {
   if (args[i] === '--cargo' && args[i + 1]) {
     cargoDirs.push(args[++i]);
+  } else if (args[i] === '--pkg' && args[i + 1]) {
+    extraPkgDirs.push(args[++i]);
   } else if (args[i] === '--out' && args[i + 1]) {
     outPath = args[++i];
   } else if (!args[i].startsWith('--')) {
@@ -66,6 +69,11 @@ if (fs.existsSync(rootPkgPath)) {
   const relDirs = [];
   for (const pat of patterns) {
     relDirs.push(...expandWorkspaceGlob(rootAbs, pat));
+  }
+  for (const extra of extraPkgDirs) {
+    for (const rel of expandWorkspaceGlob(rootAbs, extra)) {
+      if (!relDirs.includes(rel)) relDirs.push(rel);
+    }
   }
 
   const pkgNameToKey = new Map();

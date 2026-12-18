@@ -255,6 +255,9 @@ impl OrganDecl {
     pub fn consistency(&self) -> Option<&Value> {
         self.attrs.get("consistency")
     }
+    pub fn path(&self) -> Option<&str> {
+        self.attrs.get("path").and_then(Value::as_ident_or_str)
+    }
 }
 
 #[derive(Debug, Clone, PartialEq)]
