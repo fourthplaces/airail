@@ -62,18 +62,18 @@ pub fn merge_workspace_evidence(existing: Option<Json>, incoming: Json) -> Json 
                 let Some(val) = incoming_val else { continue };
                 match (prov_obj.get_mut(field), val) {
                     (Some(Json::Arr(base_arr)), Json::Arr(inc_arr)) => {
-                        if inc_arr.is_empty() {
-                            // Preserve empty array defect regardless of merge order!
+                        let base_was_empty = base_arr.is_empty();
+                        if base_was_empty || inc_arr.is_empty() {
+                            // Commutatively preserve an empty-array defect regardless of merge order!
                             base_arr.push(Json::Obj(BTreeMap::new()));
-                        } else {
-                            base_arr.extend(inc_arr);
                         }
+                        base_arr.extend(inc_arr);
                     }
                     (None, val) => {
                         prov_obj.insert(field.into(), val);
                     }
                     (Some(existing), other) => {
-                        // Preserve malformed provenance deterministically.
+                        // Preserve malformed non-array provenance commutatively in either order.
                         if matches!(existing, Json::Arr(_)) {
                             *existing = other;
                         }

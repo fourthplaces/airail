@@ -512,8 +512,20 @@ fn check_provenance_freshness(rail: &RailFile, ctx: &CheckContext, diags: &mut V
         let Some(prov) = manifest.get("provenance") else {
             continue;
         };
-        if let Some(inputs) = prov.get("inputs").and_then(Json::as_arr) {
-            verify_provenance_artifacts(rail, ctx, kind, "inputs", inputs, diags);
+        if let Some(inputs_val) = prov.get("inputs") {
+            match inputs_val.as_arr() {
+                Some(inputs) if !inputs.is_empty() => {
+                    verify_provenance_artifacts(rail, ctx, kind, "inputs", inputs, diags);
+                }
+                _ => {
+                    diags.push(Diagnostic::incomplete(
+                        "RAIL-PROVENANCE-STALE",
+                        rail.span.line,
+                        format!("provenance:{kind}:inputs"),
+                        format!("{kind} provenance.inputs must be a non-empty array when present"),
+                    ));
+                }
+            }
         }
         if let Some(outputs_val) = prov.get("outputs") {
             match outputs_val.as_arr() {
@@ -925,10 +937,7 @@ fn check_caps_and_security(rail: &RailFile, ctx: &CheckContext, diags: &mut Vec<
                 }
                 let expected_names: Option<Vec<String>> = pcm_stem.as_ref().and_then(|stem| {
                     match target_str {
-                        "react" => Some(vec![
-                            format!("{stem}.mount.tsx"),
-                            format!("{stem}.mounts.tsx"),
-                        ]),
+                        "react" => Some(vec![format!("{stem}.mount.tsx")]),
                         "dom" => Some(vec![format!("{stem}.mount.dom.ts")]),
                         _ => None,
                     }

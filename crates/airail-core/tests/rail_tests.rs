@@ -2489,12 +2489,37 @@ rail policy_only (version: v1, mode: closed) {
     assert_eq!(rep_inconsistent.outcome, checker::CheckOutcome::Incomplete, "{:?}", rep_inconsistent.diagnostics);
     assert!(rep_inconsistent.diagnostics.iter().any(|d| d.code == "RAIL-BINDING-INCOMPLETE" && d.message.contains("inconsistent or missing `pcm_components`")), "{:?}", rep_inconsistent.diagnostics);
 
-    // 11. Workspace evidence merge preserves provenance from BOTH documents regardless of order!
-    let ws1 = json::parse_json(r#"{"schema":"workspace.evidence.v1","packages":[]}"#).unwrap();
-    let ws2 = json::parse_json(r#"{"schema":"workspace.evidence.v1","packages":[],"provenance":{"outputs":[{"path":"Cargo.toml","sha256":"0"}]}}"#).unwrap();
-    let merged = airail_core::workspace::merge_workspace_evidence(Some(ws1), ws2);
-    let merged_outs = merged.get("provenance").and_then(|p| p.get("outputs")).and_then(json::Json::as_arr).unwrap();
-    assert_eq!(merged_outs.len(), 1);
+    // 11. Workspace evidence merge is order-independent for empty outputs AND null inputs!
+    let ws_valid = json::parse_json(&format!(
+        r#"{{"schema":"workspace.evidence.v1","packages":[],"provenance":{{"outputs":[{{"path":"Cargo.toml","sha256":"sha256:{sha_cargo}"}}]}}}}"#
+    )).unwrap();
+    let ws_empty_out = json::parse_json(r#"{"schema":"workspace.evidence.v1","packages":[],"provenance":{"outputs":[]}}"#).unwrap();
+    for (first, second) in [
+        (ws_valid.clone(), ws_empty_out.clone()),
+        (ws_empty_out, ws_valid),
+    ] {
+        let merged = airail_core::workspace::merge_workspace_evidence(Some(first), second);
+        let rep_ws = checker::check_rail(&rail, &checker::CheckContext {
+            workspace_evidence: Some(merged),
+            provenance_base_dir: Some(dir.clone()),
+            ..Default::default()
+        });
+        assert_eq!(rep_ws.outcome, checker::CheckOutcome::Incomplete, "{:?}", rep_ws.diagnostics);
+    }
+    let ws_null_in = json::parse_json(r#"{"schema":"workspace.evidence.v1","packages":[],"provenance":{"inputs":null}}"#).unwrap();
+    let ws_stale_in = json::parse_json(r#"{"schema":"workspace.evidence.v1","packages":[],"provenance":{"inputs":[{"path":"Cargo.toml","sha256":"0"}]}}"#).unwrap();
+    for (first, second) in [
+        (ws_null_in.clone(), ws_stale_in.clone()),
+        (ws_stale_in, ws_null_in),
+    ] {
+        let merged = airail_core::workspace::merge_workspace_evidence(Some(first), second);
+        let rep_ws = checker::check_rail(&rail, &checker::CheckContext {
+            workspace_evidence: Some(merged),
+            provenance_base_dir: Some(dir.clone()),
+            ..Default::default()
+        });
+        assert_eq!(rep_ws.outcome, checker::CheckOutcome::Incomplete, "{:?}", rep_ws.diagnostics);
+    }
 
     let _ = std::fs::remove_dir_all(&dir);
 }
