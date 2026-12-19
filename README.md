@@ -2,31 +2,33 @@
 
 **The smallest possible architecture, contract, and security schematic for modern & AI-authored software — verified in milliseconds, zero external dependencies, strictly non-Turing-complete.**
 
-> Writing leaf functions is easy. What breaks real applications — especially at AI coding speed — is everything **between** the pieces: undeclared imports creeping across layers, a silent capability widening that slips past code review, a UI button wired to a renamed machine event, or untrusted text flowing into a raw HTML sink.
+> Writing leaf functions is easy. What breaks real applications — especially at AI coding speed — is everything **between** the pieces: undeclared imports creeping across layers, a silent capability widening that slips past code review, a UI button wired to a renamed machine event, a generated mount drifting from its source, or untrusted text flowing into a raw HTML sink.
 >
-> Air Rail puts your entire **topology, authority budget, taint rules, and UI ↔ state wiring** in one tiny, expression-free `.rail` file — so humans and CI audit **40 lines instead of 40,000**.
+> Air Rail puts your entire **topology, authority budget, storage policy, taint rules, and UI ↔ state provenance** in one tiny, expression-free `.rail` schematic — so humans and CI audit **40 lines instead of 40,000**.
 
 ---
 
-## Why Air Rail (The Selling Point)
+## Why Air Rail
 
-- **One tiny schematic, zero boilerplate:** Declare module layers, organ dependencies, runtime capabilities, taint/PII classifications, domain routes, and multi-context UI mounts in one readable file.
-- **Tri-state verification (`PASS` / `FAIL` / `INCOMPLETE`):** Closed mode *never* fakes a green check when a manifest or workspace scan is missing — missing evidence exits `3` (`INCOMPLETE`) and blocks release.
-- **Fail-closed security ratchet (`rail diff --git-base`):** Adding a capability, raising a spend rate (`\$0.25/day` → `\$0.25/hour`), widening an HTTP domain list, weakening `mode: read` to `mode: rw`, or dropping a `commands` constraint fails CI immediately.
+- **One tiny schematic, zero boilerplate:** Declare module layers, organ dependency walls (across Rust + TypeScript), runtime capabilities, tenant-scoped SQLite tables, taint/secret classifications, durable routes, and multi-context UI mounts in one readable file.
+- **Tri-state fail-closed verification (`PASS` / `FAIL` / `INCOMPLETE`):** Closed mode *never* fakes a green check when a manifest, workspace scan, or binding evidence file is missing — missing evidence exits `3` (`INCOMPLETE`) and blocks release.
+- **Coherent, tamper-evident build generations (`build.manifest.v1.json`):** `rail build` compiles your `.rail` spec into canonical `topology.v1.json`, fail-closed [Airlock](../airlock) `trust.toml`, tenant-scoped `store_policy.json` (for Airlock's `StoreBroker`), and a SHA-256 `build.manifest.v1.json` sealing the entire generation together.
+- **End-to-end `.pcm` mount & generated-output provenance:** Enforce `--require-binding-evidence`, `--expected-pcm` (including root `mount` vs. fragment-only `submount` separation), and `--require-output-provenance` so generated Direct-DOM / React / SwiftUI mounts can never drift silently from checked policy or leak tainted/secret fields.
+- **Fail-closed security ratchet (`rail diff --git-base`):** Adding a capability, raising a spend rate (`$0.25/day` → `$0.25/hour`), widening an HTTP domain list, weakening `mode: read` to `mode: rw`, dropping a `commands` constraint, or loosening an `always` law fails CI immediately with a Markdown PR review card.
 - **Zero-rewrite legacy adoption (`rail.baseline.json`):** Drop Air Rail onto an existing Rust, TypeScript, or polyglot repo. Existing debt lives in a sidecar `rail.baseline.json` that can **only shrink** — new violations fail, and fixed violations fail until pruned.
-- **100% platform-agnostic & zero dependencies:** `airail-core` has **zero external crates** and **zero React/SwiftUI/DOM/Paperclip codegen**. It consumes frozen JSON manifests (`ui.manifest.v1`, `machine.manifest.v1`, `workspace.evidence.v1`, `host.schema.v1`) and emits canonical `topology.v1.json` + Airlock `trust.toml`.
+- **100% platform-agnostic & zero external crates:** `airail-core` has **zero external dependencies** and **zero React/SwiftUI/DOM/Paperclip codegen**. Prebuilt `rail` binaries ship via GitHub Releases (`v0.2.0`+, macOS arm64 & Linux x64/arm64 with `SHA256SUMS.txt`).
 
 ---
 
 ## Examples
 
-### 1. Polyglot Backend & Repo Guardrails (Zero UI Required)
+### 1. Polyglot Rust + TypeScript Architecture, Capability & Storage Schematic (Zero UI Required)
 
-Enforce acyclic layers, organ dependency walls across Rust + TypeScript packages, runtime capabilities, and shrinking legacy debt:
+Enforce acyclic layers, phantom-organ checks, layer-purity laws (`no_reach`), runtime capabilities, tenant-scoped CAS storage, and taint rules across Cargo + pnpm/npm workspaces:
 
 ```text
 rail mothership_core (version: v1, host: "mothership/v1", mode: closed) {
-  layers [domain, service, app]
+  layers [base, core, data, service, app]
 
   cap {
     fs_workspace workspace (mode: read, paths: ["./docs"])
@@ -38,37 +40,51 @@ rail mothership_core (version: v1, host: "mothership/v1", mode: closed) {
     classify     pii:       [users.email]
   }
 
-  organ kernel  (layer: domain,  allow: [])
-  organ engine  (layer: service, allow: [kernel])
-  organ desktop (layer: app,     allow: [kernel, engine])
+  organ     mothership_kit    (layer: base,    allow: [])
+  organ     mothership_core   (layer: core,    allow: [mothership_kit])
+  organ     mothership_store  (layer: data,    allow: [mothership_core], reaches: [database])
+  organ     mothership_server (layer: service, allow: [mothership_core, mothership_store], reaches: [database, network, model])
+  app organ desktop           (layer: app,     allow: [mothership_core, mothership_kit], reaches: [network])
 
   routes (mode: durable) {
-    on kernel.run_completed -> engine (dedupe: run_id) taint block
+    on mothership_core.run_completed -> mothership_server (dedupe: run_id) taint block
+  }
+
+  always "core layer performs zero direct I/O" {
+    no_reach(core, database) and no_reach(core, network) and no_reach(core, model)
   }
 
   always "spend never exceeds daily cap" { max_spend <= $0.50/day }
 }
 ```
 
-Scan Cargo, pnpm/npm, or polyglot Rust + TypeScript workspaces natively in one command:
+Scan Cargo, pnpm/npm, or polyglot workspaces natively and emit a coherent policy bundle (`trust.toml` + `store_policy.json` + `topology.v1.json` + `build.manifest.v1.json`):
 
 ```bash
+# Verify layers, organ imports, phantom organs, host-schema dep_reaches, and laws
 rail check mothership_core.rail \
   --host-schema examples/hosts/mothership.schema.json \
   --workspace .
+
+# Emit canonical Airlock trust.toml, store_policy.json, topology.v1.json & build.manifest.v1.json
+rail build mothership_core.rail \
+  --host-schema examples/hosts/mothership.schema.json \
+  --workspace . \
+  --out ./policy
 ```
 
-### 2. Multi-Context UI ↔ State Wiring (Compiles to Direct-DOM, React & SwiftUI)
+### 2. Multi-Context UI ↔ State Wiring (Named Args, Exhaustive Matching & Multi-Target Output)
 
-Air Rail binds **only** public component ports (`prop`, `variant`, `slot`, `signal`) to public `.machine` views and facts — never reaching into DOM nodes, CSS, or internal component markup:
+Air Rail binds **only** public component ports (`prop`, `variant`, `slot`, `signal`) to public `.machine` views and facts — with compile-time enum validation on named & literal `FactCall` arguments and zero access to internal DOM/CSS:
 
 ```text
 rail chat_app (version: v1, host: "mothership/v1", mode: closed) {
-  mount ChatColumn to chat.flow, composer.flow {
+  mount ChatColumn to chat.flow, composer.flow, overlay.modal {
     title     <- chat.ui.title
     draftText <- composer.draft.text
-    on draftChanged -> composer.draftUpdated
-    on sent         -> composer.messageSent
+    on draftChanged        -> composer.draftUpdated
+    on sent                -> composer.messageSent
+    on notificationsOpened -> overlay.toggled(kind: "notifications")
 
     each messages <- chat.ui.messages (key: id) as MessageRow {
       body <- row.body
@@ -89,33 +105,60 @@ rail chat_app (version: v1, host: "mothership/v1", mode: closed) {
 }
 ```
 
-From that single validated `topology.v1.json`, external adapters (like `dotwork rail-mounts`) emit **Direct-DOM** (zero React), **React** (`useSyncExternalStore`), and **SwiftUI** (`@Bindable`) with full type and payload parity.
+From the verified `topology.v1.json`, external adapters (such as Dotwork's mount emitter) generate **Direct-DOM** (zero React), **React** (`useSyncExternalStore`), and **SwiftUI** (`@Bindable`) with identical type and payload parity.
 
-### 3. Scaling Large Apps (1 Root Policy + N Feature Mounts) & PR Review Cards
+### 3. Closed-Mode `.pcm` Binding Evidence & Generated-Output Provenance
 
-Large apps split UI wiring into mount-only feature files (`features/*.rail`) while keeping all security authority (`cap`, `organ`, `layers`, `routes`, `always`, Airlock `trust.toml`) locked inside **one root policy file** (`app.rail`):
+When UI mounts live in dedicated `.pcm` (Paperclip Mount) files — including multi-file `submount` fragments — Air Rail verifies the complete chain from `.rail` policy → `.pcm` sources → generated `.mount.dom.ts` / `.mount.tsx` artifacts:
+
+```bash
+# Enforce per-document & per-instance binding.evidence.v1, exact .pcm file coverage
+# (verifying root mount vs. fragment-only submount separation), and SHA-256 output provenance
+rail check zen.rail \
+  --ui manifests/ui.manifest.v1.json \
+  --machine manifests/zenShell.manifest.json \
+  --machine manifests/airlock.manifest.json \
+  --binding mounts/zen.binding.evidence.v1.json \
+  --require-binding-evidence \
+  --expected-pcm mounts/zen.pcm \
+  --expected-pcm mounts/zen/ \
+  --require-output-provenance \
+  --provenance-root .
+```
+
+### 4. Scaling Large Apps (1 Sealed Root Policy + N Feature Fragments) & PR Review Cards
+
+Keep all security authority (`cap`, `organ`, `layers`, `routes`, `always`, Airlock `trust.toml`) locked inside **one root policy file** (`app.rail`) while teams author mount-only feature fragments (`features/*.rail`):
 
 ```bash
 # Check N mount-only feature files against 1 sealed root policy
-# (rejects any `cap`/`organ`/`layers`/`routes`/`always` inside feature files,
-#  while still inheriting root `taint` and `classify secret` rules!)
-rail check --policy app.rail features/*.rail --ui ui.manifest.v1.json --machine manifests/*.json
+# (rejects any cap/organ/layers/routes/always in feature files while inheriting root taint & secret rules)
+rail check --policy app.rail features/*.rail \
+  --ui ui.manifest.v1.json \
+  --machine manifests/*.json
 
-# Emit per-feature `<name>.topology.v1.json` WITHOUT touching Airlock `trust.toml`
-rail build --policy app.rail features/*.rail --ui ui.manifest.v1.json --machine manifests/*.json --out gen/
+# Emit per-feature <name>.topology.v1.json WITHOUT touching Airlock trust.toml
+rail build --policy app.rail features/*.rail \
+  --ui ui.manifest.v1.json \
+  --machine manifests/*.json \
+  --out gen/
 
 # Render a Markdown-ready PR Review Card (exits 1 if any authority widened or law regressed)
 rail diff app.rail --git-base origin/main --summary
 ```
 
-### 4. Shrinking Debt Ratchet (`rail.baseline.json`)
+### 5. Monotonically Shrinking Legacy Debt (`rail.baseline.json`)
+
+Adopt Air Rail on day 1 without rewriting existing violations — then enforce in CI that debt can **only shrink**:
 
 ```bash
-# Onboard an existing repo without rewriting it on day 1
+# Capture existing debt once
 rail baseline init app.rail --workspace . --out rail.baseline.json
 
-# CI fails on any new violation OR any fixed violation not yet removed from baseline
-rail check app.rail --workspace . --baseline rail.baseline.json
+# CI fails on any new violation, any fixed violation not yet pruned, OR any baseline growth vs origin/main
+rail check app.rail --workspace . \
+  --baseline rail.baseline.json \
+  --git-base-baseline origin/main:rail.baseline.json
 
 # Shrink the baseline after fixing debt (can only delete resolved entries)
 rail baseline prune app.rail --workspace . --baseline rail.baseline.json
@@ -127,10 +170,10 @@ rail baseline prune app.rail --workspace . --baseline rail.baseline.json
 
 | Air Rail **IS** | Air Rail **IS NOT** |
 | :--- | :--- |
-| A **strictly non-Turing-complete** declarative contract & boundary schematic (no expressions, loops, variables, or functions) | A general-purpose programming language or scripting DSL |
-| A **manifest-driven verifier** checking module layers, organ deps, capabilities, taint, exhaustive `match`/`each`, and signal ↔ fact payload types | A UI framework, CSS/layout engine, or DOM/React/SwiftUI code generator (those live in Paperclip/Dotwork) |
-| A **semantic diff ratchet & canonical emitter** producing `topology.v1.json` and fail-closed Airlock `trust.toml` | A statechart runtime or durable workflow executor like Temporal/Restate (state & async execution live in Tinkertank) |
-| A **compile-time architectural & policy guardrail** that refuses incomplete evidence in closed mode | A runtime OS sandbox or credential proxy (kernel/network enforcement lives in Airlock) |
+| A **strictly non-Turing-complete** declarative architecture, contract & policy schematic (no expressions, loops, variables, or functions) | A general-purpose programming language or scripting DSL |
+| A **manifest- & provenance-driven verifier** checking layers, organ deps, capabilities, taint/secret flows, exhaustive `match`/`each`, `.pcm` coverage, and output SHA-256 provenance | A UI framework, CSS/layout engine, or DOM/React/SwiftUI code generator (those live in Paperclip / Dotwork) |
+| A **semantic diff ratchet & canonical emitter** producing `topology.v1.json`, `store_policy.json`, fail-closed Airlock `trust.toml`, and `build.manifest.v1.json` | A statechart runtime or workflow executor (state, timing, and async effects live in [Tinkertank](../tinkertank)) |
+| A **compile-time architectural & policy guardrail** that exits `3` (`INCOMPLETE`) instead of faking green checks in closed mode | A runtime OS sandbox, egress proxy, or credential vault (kernel & runtime enforcement live in [Airlock](../airlock)) |
 
 ---
 
@@ -138,10 +181,10 @@ rail baseline prune app.rail --workspace . --baseline rail.baseline.json
 
 | Pillar | Question It Owns | Never Implies |
 | :--- | :--- | :--- |
-| **[Paperclip / Dotwork](../dotwork)** (`.pc`) | What can the user see and interact with? | Application state or business logic |
-| **[Tinkertank](../tinkertank)** (`.machine`) | What transitions, timers, effects, and views are legal? | Visual layout or runtime OS security |
-| **Air Rail** (`.rail`) | Which components may talk, bind, and exercise authority? | Runtime enforcement outside the process |
-| **[Airlock](../airlock)** (`trust.toml`) | What authority can this running process actually exercise? | That every permitted action is semantically right |
+| **[Paperclip / Dotwork](../dotwork)** (`.pc` / `.pcm`) | What can the user see and interact with? | Application state or business logic |
+| **[Tinkertank](../tinkertank)** (`.machine`) | What transitions, timers, effects, guards, and views are legal? | Visual layout or runtime OS security |
+| **Air Rail** (`.rail`) | Which modules and components may talk, bind, store data, and exercise authority? | Runtime enforcement outside the process |
+| **[Airlock](../airlock)** (`trust.toml` + `store_policy.json`) | What authority can this running process actually exercise at OS, network, and DB boundaries? | That every permitted action is semantically right |
 
 ---
 
@@ -150,24 +193,27 @@ rail baseline prune app.rail --workspace . --baseline rail.baseline.json
 | Command | Purpose | Exit Codes |
 | :--- | :--- | :--- |
 | `rail view <app.rail>` | Render deterministic ASCII schematic of layers, organs, caps, routes, and mounts | `0` ok |
-| `rail check [--policy <root.rail>] <file.rail...>` | Verify manifests, organs, caps, taint, laws, mount fragments, and optional `--baseline` | `0` PASS · `1` FAIL · `3` INCOMPLETE |
+| `rail plan <app.rail> --out <topology.v1.json>` | Emit canonical topology IR plan for external scaffolding adapters | `0` ok |
+| `rail check [--policy <root.rail>] <file.rail...>` | Verify manifests, organs, caps, taint/secrets, laws, `.pcm` provenance, outputs, and optional `--baseline` | `0` PASS · `1` FAIL · `3` INCOMPLETE |
 | `rail diff <head.rail> --git-base <ref> [--summary]` | Fail-closed semantic authority & guardrail widening ratchet + Markdown PR review card | `0` clean · `1` widened/regressed |
-| `rail build [--policy <root.rail>] <file.rail...> --out <dir>` | Check first, then emit `topology.v1.json` + Airlock `trust.toml` (or per-fragment `*.topology.v1.json` in `--policy` mode without touching `trust.toml`) | `0` emitted · `1` FAIL · `3` INCOMPLETE |
+| `rail build [--policy <root.rail>] <file.rail...> --out <dir>` | Check first, then atomically emit `topology.v1.json`, `trust.toml`, optional `store_policy.json`, and `build.manifest.v1.json` | `0` emitted · `1` FAIL · `3` INCOMPLETE |
 | `rail baseline init \| prune <app.rail>` | Initialize or monotonically shrink `rail.baseline.json` | `0` ok · `1` error |
 
-Key flags: `--policy <root.rail>`, `--ui <ui.manifest.v1.json>` (repeatable), `--machine <machine.manifest.v1.json>` (repeatable), `--host-schema <host.schema.json>`, `--workspace <dir>` (repeatable, native Cargo + pnpm/npm), `--evidence <workspace.evidence.v1.json>` (repeatable), `--baseline <rail.baseline.json>`, `--summary`.
+Key flags: `--policy <root.rail>`, `--ui <ui.manifest.v1.json>` (repeatable), `--machine <machine.manifest.v1.json>` (repeatable), `--binding <binding.evidence.v1.json>` (repeatable), `--require-binding-evidence`, `--expected-pcm <file-or-dir>` (repeatable), `--require-output-provenance`, `--provenance-root <dir>`, `--host-schema <host.schema.json>`, `--workspace <dir>` (repeatable, native Cargo + pnpm/npm), `--evidence <workspace.evidence.v1.json>` (repeatable), `--baseline <rail.baseline.json>`, `--git-base-baseline <ref:path>`, `--summary`.
 
 ---
 
 ## Quick Start & Verification
 
+Requires **Rust** (stable) — or download a prebuilt `rail` release tarball (with `SHA256SUMS.txt`) from [GitHub Releases](https://github.com/fourthplaces/airail/releases).
+
 ```bash
-# Run unit tests + zero-warning clippy + build CLI
+# 1. Run all 29 Rust workspace tests + zero-warning clippy + build CLI
 RUSTC_WRAPPER='' cargo test --workspace
 RUSTC_WRAPPER='' cargo clippy --workspace --all-targets -- -D warnings
-RUSTC_WRAPPER='' cargo build --bin rail
+RUSTC_WRAPPER='' cargo build --release --bin rail
 
-# Run the full 16-test cross-tool conformance & negative-fixture suite
-# (Paperclip + Tinkertank + Air Rail + Airlock, including live DOM, strict TS, SwiftUI, --policy, and review cards)
+# 2. Run the cross-tool conformance & negative-fixture suite
+# (Paperclip + Tinkertank + Air Rail + Airlock: live DOM, strict TS, SwiftUI, --policy, provenance, and review cards)
 node tests/conformance.mjs
 ```
