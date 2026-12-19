@@ -764,6 +764,195 @@ fn check_layers_and_organs(rail: &RailFile, diags: &mut Vec<Diagnostic>) {
     }
 }
 
+struct BindingPcmProvenance<'a> {
+    /// Owning root `.pcm` path (explicit `binding.source`, or sole `.pcm` in legacy evidence).
+    owner_raw: Option<&'a str>,
+    /// Canonical path of `owner_raw` on disk (if unambiguous, safe, and readable).
+    owner_canon: Option<PathBuf>,
+    /// Canonical paths of all other `.pcm` entries in `provenance.inputs` (imported fragments).
+    imports_canon: BTreeSet<PathBuf>,
+    /// True iff this binding passed closed-mode structural provenance checks and is eligible to
+    /// credit `covered_canon_pcms` / `covered_imported_pcms`.
+    valid_for_coverage: bool,
+}
+
+fn resolve_provenance_candidate(raw: &str, base_dir: Option<&PathBuf>) -> Option<PathBuf> {
+    let cand = PathBuf::from(raw);
+    if base_dir.is_some()
+        && cand
+            .components()
+            .any(|c| matches!(c, std::path::Component::ParentDir))
+    {
+        return None;
+    }
+    if cand.is_absolute() {
+        Some(cand)
+    } else if let Some(base) = base_dir {
+        Some(base.join(cand))
+    } else {
+        Some(cand)
+    }
+}
+
+/// Validates closed-mode `.pcm` ownership (`source` + pure flat `provenance.inputs`) once per
+/// binding document so `--require-output-provenance`, `--expected-pcm`, and multi-mount
+/// `pcm_components` sibling completeness share one canonical identity.
+fn inspect_all_binding_pcm_provenance<'a>(
+    rail: &RailFile,
+    ctx: &'a CheckContext,
+    diags: &mut Vec<Diagnostic>,
+) -> Vec<BindingPcmProvenance<'a>> {
+    let mut results = Vec::with_capacity(ctx.binding_evidences.len());
+
+    for binding in &ctx.binding_evidences {
+        let component_opt = binding
+            .get("component")
+            .and_then(Json::as_str)
+            .filter(|s| !s.trim().is_empty());
+        let comp = component_opt.unwrap_or("<unknown>");
+        let has_edges = binding.get("edges").and_then(Json::as_arr).is_some();
+        let mut prov_valid = component_opt.is_some()
+            && has_edges
+            && binding.get("complete").and_then(Json::as_bool) == Some(true);
+
+        let inputs_arr = binding
+            .get("provenance")
+            .and_then(|p| p.get("inputs"))
+            .and_then(Json::as_arr);
+
+        let Some(inputs) = inputs_arr.filter(|arr| !arr.is_empty()) else {
+            results.push(BindingPcmProvenance {
+                owner_raw: None,
+                owner_canon: None,
+                imports_canon: BTreeSet::new(),
+                valid_for_coverage: false,
+            });
+            continue;
+        };
+
+        let mut pcm_inputs: Vec<(&'a str, Option<PathBuf>)> = Vec::new();
+        for inp in inputs {
+            let Some(p) = inp
+                .get("path")
+                .and_then(Json::as_str)
+                .filter(|s| !s.trim().is_empty())
+            else {
+                continue;
+            };
+            if !crate::pcm::is_pcm_path(p) {
+                continue;
+            }
+            let canon = resolve_provenance_candidate(p, ctx.provenance_base_dir.as_ref())
+                .and_then(|r| std::fs::canonicalize(&r).ok());
+            if canon.is_none() {
+                prov_valid = false;
+            }
+            pcm_inputs.push((p, canon));
+        }
+
+        let (owner_raw, owner_canon, imports_canon) = if let Some(source_val) = binding.get("source")
+        {
+            let source_opt = source_val
+                .as_str()
+                .filter(|s| !s.trim().is_empty() && crate::pcm::is_pcm_path(s));
+            let resolved_opt = source_opt
+                .and_then(|s| resolve_provenance_candidate(s, ctx.provenance_base_dir.as_ref()));
+            match (source_opt, resolved_opt) {
+                (Some(source_str), Some(resolved)) => {
+                    let source_canon = std::fs::canonicalize(&resolved).ok();
+                    let in_provenance = if let Some(ref sc) = source_canon {
+                        pcm_inputs.iter().any(|(_, c)| c.as_ref() == Some(sc))
+                    } else {
+                        pcm_inputs.iter().any(|(raw, _)| *raw == source_str)
+                    };
+                    if !in_provenance {
+                        prov_valid = false;
+                        diags.push(Diagnostic::incomplete(
+                            "RAIL-BINDING-INCOMPLETE",
+                            rail.span.line,
+                            format!("binding:{comp}:source_missing_from_provenance"),
+                            format!(
+                                "binding.evidence.v1 for '{comp}' declares `source: \"{source_str}\"` which is missing from `provenance.inputs`"
+                            ),
+                        ));
+                        (None, None, BTreeSet::new())
+                    } else {
+                        if source_canon.is_none() {
+                            prov_valid = false;
+                        }
+                        let mut imports = BTreeSet::new();
+                        for (_, canon_opt) in &pcm_inputs {
+                            if let Some(c) = canon_opt
+                                && source_canon.as_ref() != Some(c)
+                            {
+                                imports.insert(c.clone());
+                            }
+                        }
+                        (Some(source_str), source_canon, imports)
+                    }
+                }
+                _ => {
+                    prov_valid = false;
+                    diags.push(Diagnostic::incomplete(
+                        "RAIL-BINDING-INCOMPLETE",
+                        rail.span.line,
+                        format!("binding:{comp}:invalid_source"),
+                        format!(
+                            "binding.evidence.v1 for '{comp}' has invalid `source` (expected safe non-empty `.pcm` path string)"
+                        ),
+                    ));
+                    (None, None, BTreeSet::new())
+                }
+            }
+        } else if pcm_inputs.len() > 1 {
+            prov_valid = false;
+            let raw_paths: Vec<&str> = pcm_inputs.iter().map(|(p, _)| *p).collect();
+            diags.push(Diagnostic::incomplete(
+                "RAIL-BINDING-INCOMPLETE",
+                rail.span.line,
+                format!("binding:{comp}:ambiguous_pcm_owner"),
+                format!(
+                    "binding.evidence.v1 for '{comp}' lists {} `.pcm` files in `provenance.inputs` ({raw_paths:?}) without declaring `source`; each binding record must have a single owning `.pcm` source",
+                    pcm_inputs.len()
+                ),
+            ));
+            (None, None, BTreeSet::new())
+        } else if let Some((raw, canon)) = pcm_inputs.first() {
+            (Some(*raw), canon.clone(), BTreeSet::new())
+        } else {
+            (None, None, BTreeSet::new())
+        };
+
+        // Enforce root-vs-fragment separation: a fragment-only `.pcm` (declaring only `submount`,
+        // zero top-level `mount`) cannot masquerade as the owning root `.pcm` of a binding.
+        if let Some(ref owner_c) = owner_canon
+            && let Ok(src) = std::fs::read_to_string(owner_c)
+            && let Ok(top) = crate::pcm::parse_pcm_top_level(&src)
+            && top.is_fragment_only()
+        {
+            prov_valid = false;
+            diags.push(Diagnostic::incomplete(
+                "RAIL-BINDING-INCOMPLETE",
+                rail.span.line,
+                format!("binding:{comp}:fragment_as_owner"),
+                format!(
+                    "binding.evidence.v1 for '{comp}' lists fragment-only `.pcm` '{}' (declares only `submount`, zero top-level `mount`) as its owning root `.pcm`",
+                    owner_c.display()
+                ),
+            ));
+        }
+
+        results.push(BindingPcmProvenance {
+            owner_raw,
+            owner_canon,
+            imports_canon,
+            valid_for_coverage: prov_valid,
+        });
+    }
+
+    results
+}
+
 fn check_caps_and_security(rail: &RailFile, ctx: &CheckContext, diags: &mut Vec<Diagnostic>) {
     let allowed_cap_kinds: Option<BTreeSet<String>> = ctx
         .host_schema
@@ -853,6 +1042,15 @@ fn check_caps_and_security(rail: &RailFile, ctx: &CheckContext, diags: &mut Vec<
 
     // Also enforce classified secret, taint sink, completeness, and wildcard-privileged rules
     // across decoupled `binding.evidence.v1` emitted by external UI mount compilers (e.g., `paperclip-mount`).
+    // In closed mode, inspect each binding's `.pcm` ownership (`source` + flat `provenance.inputs`)
+    // ONCE so `--require-output-provenance`, `--expected-pcm`, and multi-mount `pcm_components`
+    // sibling completeness share one canonical provenance view.
+    let parsed_pcm_prov: Vec<BindingPcmProvenance<'_>> = if rail.mode == RailMode::Closed {
+        inspect_all_binding_pcm_provenance(rail, ctx, diags)
+    } else {
+        Vec::new()
+    };
+
     let mut covered_binding_components: BTreeMap<String, usize> = BTreeMap::new();
     for (binding_idx, binding) in ctx.binding_evidences.iter().enumerate() {
         let component_opt = binding
@@ -906,25 +1104,15 @@ fn check_caps_and_security(rail: &RailFile, ctx: &CheckContext, diags: &mut Vec<
                     .get("target")
                     .and_then(Json::as_str)
                     .unwrap_or("");
-                let pcm_paths: Vec<&str> = binding
-                    .get("provenance")
-                    .and_then(|p| p.get("inputs"))
-                    .and_then(Json::as_arr)
-                    .map(|arr| {
-                        arr.iter()
-                            .filter_map(|inp| inp.get("path").and_then(Json::as_str))
-                            .filter(|p| p.ends_with(".pcm"))
-                            .collect()
-                    })
-                    .unwrap_or_default();
-                let pcm_stem: Option<String> = if pcm_paths.len() == 1 {
-                    std::path::Path::new(pcm_paths[0])
-                        .file_stem()
-                        .and_then(|s| s.to_str())
-                        .map(String::from)
-                } else {
-                    None
-                };
+                let pcm_stem: Option<String> = parsed_pcm_prov
+                    .get(binding_idx)
+                    .and_then(|p| p.owner_raw)
+                    .and_then(|p| {
+                        std::path::Path::new(p)
+                            .file_stem()
+                            .and_then(|s| s.to_str())
+                            .map(String::from)
+                    });
                 if pcm_stem.is_none() {
                     diags.push(Diagnostic::incomplete(
                         "RAIL-BINDING-INCOMPLETE",
@@ -1125,61 +1313,27 @@ fn check_caps_and_security(rail: &RailFile, ctx: &CheckContext, diags: &mut Vec<
             }
         }
 
-        // Resolve each binding's unambiguous owning `.pcm` file (canonicalized) once so BOTH
-        // `--expected-pcm` coverage and multi-mount `pcm_components` sibling completeness share
-        // one canonical identity and a single binding cannot claim ownership of multiple `.pcm` files.
+        // Build coverage sets from the single-pass `parsed_pcm_prov` analysis so `--expected-pcm`
+        // coverage and multi-mount `pcm_components` sibling completeness share one canonical
+        // identity, and only valid closed-mode bindings credit owning or imported `.pcm` files.
         let mut owned_pcm_by_binding: Vec<Option<PathBuf>> =
             Vec::with_capacity(ctx.binding_evidences.len());
         let mut covered_canon_pcms: BTreeSet<PathBuf> = BTreeSet::new();
-        for binding in &ctx.binding_evidences {
-            let comp = binding
-                .get("component")
-                .and_then(Json::as_str)
-                .unwrap_or("<unknown>");
-            let pcm_paths: Vec<&str> = binding
-                .get("provenance")
-                .and_then(|p| p.get("inputs"))
-                .and_then(Json::as_arr)
-                .map(|arr| {
-                    arr.iter()
-                        .filter_map(|inp| inp.get("path").and_then(Json::as_str))
-                        .filter(|p| p.ends_with(".pcm"))
-                        .collect()
-                })
-                .unwrap_or_default();
-            if pcm_paths.len() > 1 {
-                diags.push(Diagnostic::incomplete(
-                    "RAIL-BINDING-INCOMPLETE",
-                    rail.span.line,
-                    format!("binding:{comp}:ambiguous_pcm_owner"),
-                    format!(
-                        "binding.evidence.v1 for '{comp}' lists {} `.pcm` files in `provenance.inputs` ({:?}); each binding record must have a single owning `.pcm` source",
-                        pcm_paths.len(),
-                        pcm_paths
-                    ),
-                ));
-                owned_pcm_by_binding.push(None);
-                continue;
-            }
-            let owner_canon = pcm_paths.first().and_then(|p| {
-                let cand = PathBuf::from(p);
-                let resolved = if cand.is_absolute() {
-                    cand
-                } else if let Some(base) = &ctx.provenance_base_dir {
-                    base.join(cand)
-                } else {
-                    cand
-                };
-                std::fs::canonicalize(&resolved).ok()
-            });
-            if let Some(ref canon) = owner_canon {
+        let mut covered_imported_pcms: BTreeSet<PathBuf> = BTreeSet::new();
+        for prov in &parsed_pcm_prov {
+            if prov.valid_for_coverage
+                && let Some(ref canon) = prov.owner_canon
+            {
                 covered_canon_pcms.insert(canon.clone());
+                covered_imported_pcms.extend(prov.imports_canon.iter().cloned());
             }
-            owned_pcm_by_binding.push(owner_canon);
+            owned_pcm_by_binding.push(prov.owner_canon.clone());
         }
 
         // Enforce explicit `--expected-pcm` coverage: every expected `.pcm` file on disk MUST
-        // be the unambiguous owning `.pcm` source of at least one `binding.evidence.v1` record.
+        // either be the unambiguous owning root `.pcm` of a valid `binding.evidence.v1` record,
+        // OR be a strictly fragment-only `.pcm` (>=1 top-level `submount`, 0 top-level `mount`)
+        // that is transitively imported by a valid closed-mode root binding.
         if !ctx.expected_pcm_files.is_empty() {
             for expected_pcm in &ctx.expected_pcm_files {
                 let resolved = if expected_pcm.is_absolute() {
@@ -1191,7 +1345,16 @@ fn check_caps_and_security(rail: &RailFile, ctx: &CheckContext, diags: &mut Vec<
                 };
                 match std::fs::canonicalize(&resolved) {
                     Ok(canon) => {
-                        if !covered_canon_pcms.contains(&canon) {
+                        if covered_canon_pcms.contains(&canon) {
+                            continue;
+                        }
+                        let credited_as_fragment = covered_imported_pcms.contains(&canon)
+                            && std::fs::read_to_string(&canon)
+                                .ok()
+                                .and_then(|src| crate::pcm::parse_pcm_top_level(&src).ok())
+                                .map(|top| top.is_fragment_only())
+                                .unwrap_or(false);
+                        if !credited_as_fragment {
                             diags.push(Diagnostic::incomplete(
                                 "RAIL-BINDING-INCOMPLETE",
                                 rail.span.line,

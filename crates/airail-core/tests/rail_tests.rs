@@ -2523,3 +2523,464 @@ rail policy_only (version: v1, mode: closed) {
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn multifile_pcm_source_provenance_enforces_freshness_ownership_and_expected_pcm_boundaries() {
+    let dir = std::env::temp_dir().join(format!("airail-multifile-pcm-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let mounts_dir = dir.join("mounts");
+    let zen_dir = mounts_dir.join("zen");
+    let nested_dir = zen_dir.join("nested");
+    std::fs::create_dir_all(&nested_dir).unwrap();
+
+    // Owning root `.pcm` + 3 fragment-only `.pcm` files (including tricky `to mount.flow`,
+    // `as mount`, and comments/strings mentioning `mount`).
+    let zen_pcm_bytes = br#"
+import "./zen/chat.pcm" as ChatPanel
+import "./zen/sidebar.pcm" as SidebarPanel
+
+mount ZenWindow to app.flow, mount.flow {
+  mount ChatPanel at chatSlot
+  mount SidebarPanel at sidebarSlot
+}
+"#;
+    let chat_pcm_bytes = br#"
+// mount FakeCommentRoot to app.flow {}
+/* mount FakeBlockCommentRoot to app.flow {} */
+import "./nested/row.pcm" as mount
+
+submount ChatPanel: ZenChatColumn to mount.flow {
+  title <- "mount FakeStringRoot {}"
+  on send -> app.sendMessage
+  mount mount at rowSlot
+}
+"#;
+    let row_pcm_bytes = b"submount RowItem: ChatRow {\n  on open -> app.openRow\n}\n";
+    let sidebar_pcm_bytes = b"submount SidebarPanel: ZenSidebar {\n  on select -> app.selectItem\n}\n";
+    let zen_out_bytes = b"// emitted zen mount\nexport function mountZenWindowDom() {}\n";
+
+    std::fs::write(mounts_dir.join("zen.pcm"), zen_pcm_bytes).unwrap();
+    std::fs::write(zen_dir.join("chat.pcm"), chat_pcm_bytes).unwrap();
+    std::fs::write(nested_dir.join("row.pcm"), row_pcm_bytes).unwrap();
+    std::fs::write(zen_dir.join("sidebar.pcm"), sidebar_pcm_bytes).unwrap();
+    std::fs::write(dir.join("zen.mount.dom.ts"), zen_out_bytes).unwrap();
+
+    let sha_zen = airail_core::sha256::sha256_hex(zen_pcm_bytes);
+    let sha_chat = airail_core::sha256::sha256_hex(chat_pcm_bytes);
+    let sha_row = airail_core::sha256::sha256_hex(row_pcm_bytes);
+    let sha_sidebar = airail_core::sha256::sha256_hex(sidebar_pcm_bytes);
+    let sha_out = airail_core::sha256::sha256_hex(zen_out_bytes);
+
+    let rail = parser::parse_rail(
+        r#"
+rail zen_policy (version: v1, mode: closed) {
+  layers [ui]
+}
+"#,
+    )
+    .unwrap();
+    let ui = json::parse_json(
+        r#"{
+        "schema": "ui.manifest.v1",
+        "components": {
+            "ZenWindow":     { "ports": { "chatSlot": { "kind": "slot" }, "sidebarSlot": { "kind": "slot" } } },
+            "ZenChatColumn": { "ports": { "send": { "kind": "signal", "required": true } } },
+            "ZenSidebar":    { "ports": { "select": { "kind": "signal", "required": true } } },
+            "ChatRow":       { "ports": { "open": { "kind": "signal", "required": true } } }
+        }
+    }"#,
+    )
+    .unwrap();
+    let mach = json::parse_json(
+        r#"{
+        "schema": "machine.manifest.v1",
+        "context": "app",
+        "machines": { "flow": { "states": ["ready"] } },
+        "in_facts": [
+            { "name": "sendMessage", "fields": {} },
+            { "name": "selectItem", "fields": {} },
+            { "name": "openRow", "fields": {} }
+        ],
+        "views": {}
+    }"#,
+    )
+    .unwrap();
+
+    let make_valid_ev = || {
+        json::parse_json(&format!(
+            r#"{{
+                "schema": "binding.evidence.v1",
+                "producer": "paperclip-mount",
+                "source": "mounts/zen.pcm",
+                "component": "ZenWindow",
+                "target": "dom",
+                "complete": true,
+                "pcm_components": ["ZenWindow"],
+                "provenance": {{
+                    "inputs": [
+                        {{ "path": "mounts/zen.pcm", "sha256": "sha256:{sha_zen}" }},
+                        {{ "path": "mounts/zen/chat.pcm", "sha256": "sha256:{sha_chat}" }},
+                        {{ "path": "mounts/zen/nested/row.pcm", "sha256": "sha256:{sha_row}" }},
+                        {{ "path": "mounts/zen/sidebar.pcm", "sha256": "sha256:{sha_sidebar}" }}
+                    ],
+                    "outputs": [
+                        {{ "path": "zen.mount.dom.ts", "sha256": "sha256:{sha_out}" }}
+                    ]
+                }},
+                "mounted_instances": [
+                    {{ "instance": "ZenWindow", "component": "ZenWindow" }},
+                    {{ "instance": "ZenWindow.chatSlot.ZenChatColumn", "component": "ZenChatColumn" }},
+                    {{ "instance": "ZenWindow.chatSlot.ZenChatColumn.rowSlot.ChatRow", "component": "ChatRow" }},
+                    {{ "instance": "ZenWindow.sidebarSlot.ZenSidebar", "component": "ZenSidebar" }}
+                ],
+                "edges": [
+                    {{ "instance": "ZenWindow.chatSlot.ZenChatColumn", "kind": "signal", "from": "ZenChatColumn.send", "to": "app.sendMessage" }},
+                    {{ "instance": "ZenWindow.chatSlot.ZenChatColumn.rowSlot.ChatRow", "kind": "signal", "from": "ChatRow.open", "to": "app.openRow" }},
+                    {{ "instance": "ZenWindow.sidebarSlot.ZenSidebar", "kind": "signal", "from": "ZenSidebar.select", "to": "app.selectItem" }}
+                ]
+            }}"#
+        ))
+        .unwrap()
+    };
+
+    let all_expected_pcms = vec![
+        mounts_dir.join("zen.pcm"),
+        zen_dir.join("chat.pcm"),
+        nested_dir.join("row.pcm"),
+        zen_dir.join("sidebar.pcm"),
+    ];
+
+    // 1. Valid multi-file binding.evidence.v1 (`source` + flat `provenance.inputs` +
+    //    `--require-binding-evidence` + `--require-output-provenance` + `--expected-pcm`) -> PASS
+    let rep_ok = checker::check_rail(
+        &rail,
+        &checker::CheckContext {
+            ui_manifests: vec![ui.clone()],
+            machine_manifests: vec![mach.clone()],
+            binding_evidences: vec![make_valid_ev()],
+            provenance_base_dir: Some(dir.clone()),
+            require_binding_evidence: true,
+            expected_pcm_files: all_expected_pcms.clone(),
+            require_output_provenance: true,
+            ..Default::default()
+        },
+    );
+    assert_eq!(rep_ok.outcome, checker::CheckOutcome::Pass, "{:?}", rep_ok.diagnostics);
+
+    // 2. Tampering 1 byte in an imported fragment `.pcm` on disk -> INCOMPLETE (RAIL-PROVENANCE-STALE)
+    let mut tampered_sidebar = sidebar_pcm_bytes.to_vec();
+    tampered_sidebar.push(b' ');
+    std::fs::write(zen_dir.join("sidebar.pcm"), &tampered_sidebar).unwrap();
+    let rep_tamper = checker::check_rail(
+        &rail,
+        &checker::CheckContext {
+            ui_manifests: vec![ui.clone()],
+            machine_manifests: vec![mach.clone()],
+            binding_evidences: vec![make_valid_ev()],
+            provenance_base_dir: Some(dir.clone()),
+            require_binding_evidence: true,
+            expected_pcm_files: all_expected_pcms.clone(),
+            require_output_provenance: true,
+            ..Default::default()
+        },
+    );
+    assert_eq!(rep_tamper.outcome, checker::CheckOutcome::Incomplete, "{:?}", rep_tamper.diagnostics);
+    assert!(
+        rep_tamper
+            .diagnostics
+            .iter()
+            .any(|d| d.code == "RAIL-PROVENANCE-STALE" && d.message.contains("sidebar.pcm")),
+        "{:?}",
+        rep_tamper.diagnostics
+    );
+    assert!(
+        rep_tamper.diagnostics.iter().all(|d| d.code == "RAIL-PROVENANCE-STALE"),
+        "tampering 1 byte should report clean RAIL-PROVENANCE-STALE: {:?}",
+        rep_tamper.diagnostics
+    );
+    std::fs::write(zen_dir.join("sidebar.pcm"), sidebar_pcm_bytes).unwrap();
+
+    // 3. Deleting an imported fragment `.pcm` on disk -> INCOMPLETE (RAIL-PROVENANCE-STALE)
+    std::fs::remove_file(nested_dir.join("row.pcm")).unwrap();
+    let rep_deleted = checker::check_rail(
+        &rail,
+        &checker::CheckContext {
+            ui_manifests: vec![ui.clone()],
+            machine_manifests: vec![mach.clone()],
+            binding_evidences: vec![make_valid_ev()],
+            provenance_base_dir: Some(dir.clone()),
+            require_binding_evidence: true,
+            require_output_provenance: true,
+            ..Default::default()
+        },
+    );
+    assert_eq!(rep_deleted.outcome, checker::CheckOutcome::Incomplete, "{:?}", rep_deleted.diagnostics);
+    assert!(
+        rep_deleted
+            .diagnostics
+            .iter()
+            .any(|d| d.code == "RAIL-PROVENANCE-STALE" && d.message.contains("row.pcm")),
+        "{:?}",
+        rep_deleted.diagnostics
+    );
+    std::fs::write(nested_dir.join("row.pcm"), row_pcm_bytes).unwrap();
+
+    // 4. Legacy multi-`.pcm` evidence WITHOUT `source` -> still INCOMPLETE (`ambiguous_pcm_owner`)
+    let ev_no_source_multi = json::parse_json(&format!(
+        r#"{{
+            "schema": "binding.evidence.v1",
+            "component": "ZenWindow",
+            "target": "dom",
+            "complete": true,
+            "pcm_components": ["ZenWindow"],
+            "provenance": {{
+                "inputs": [
+                    {{ "path": "mounts/zen.pcm", "sha256": "sha256:{sha_zen}" }},
+                    {{ "path": "mounts/zen/sidebar.pcm", "sha256": "sha256:{sha_sidebar}" }}
+                ],
+                "outputs": [{{ "path": "zen.mount.dom.ts", "sha256": "sha256:{sha_out}" }}]
+            }},
+            "mounted_instances": [{{ "instance": "ZenWindow", "component": "ZenWindow" }}],
+            "edges": []
+        }}"#
+    ))
+    .unwrap();
+    let rep_ambig = checker::check_rail(
+        &rail,
+        &checker::CheckContext {
+            ui_manifests: vec![ui.clone()],
+            machine_manifests: vec![mach.clone()],
+            binding_evidences: vec![ev_no_source_multi],
+            provenance_base_dir: Some(dir.clone()),
+            require_binding_evidence: true,
+            ..Default::default()
+        },
+    );
+    assert_eq!(rep_ambig.outcome, checker::CheckOutcome::Incomplete, "{:?}", rep_ambig.diagnostics);
+    assert!(
+        rep_ambig.diagnostics.iter().any(|d| {
+            d.code == "RAIL-BINDING-INCOMPLETE"
+                && d.evidence.as_deref() == Some("binding:ZenWindow:ambiguous_pcm_owner")
+        }),
+        "{:?}",
+        rep_ambig.diagnostics
+    );
+
+    // 5a. Spoofing a real root `.pcm` (declaring top-level `mount ...`) into another binding's
+    //     `provenance.inputs` under `--expected-pcm` -> INCOMPLETE (spoofing blocked).
+    let real_root_bytes = b"mount OtherRoot to app.flow {\n  on send -> app.sendMessage\n}\n";
+    let hybrid_bytes = b"submount SharedSub: ZenSidebar {\n  on select -> app.selectItem\n}\nmount HybridRoot to app.flow {}\n";
+    let malformed_frag_bytes = b"submount Broken: ZenSidebar {\n  title <- ui.t\nmount HiddenRoot to app.flow {}\n";
+    std::fs::write(mounts_dir.join("other.pcm"), real_root_bytes).unwrap();
+    std::fs::write(mounts_dir.join("hybrid.pcm"), hybrid_bytes).unwrap();
+    std::fs::write(mounts_dir.join("broken.pcm"), malformed_frag_bytes).unwrap();
+    let sha_other = airail_core::sha256::sha256_hex(real_root_bytes);
+    let sha_hybrid = airail_core::sha256::sha256_hex(hybrid_bytes);
+    let sha_broken = airail_core::sha256::sha256_hex(malformed_frag_bytes);
+
+    for (spoof_name, spoof_sha) in [
+        ("other.pcm", &sha_other),
+        ("hybrid.pcm", &sha_hybrid),
+        ("broken.pcm", &sha_broken),
+    ] {
+        let ev_spoof = json::parse_json(&format!(
+            r#"{{
+                "schema": "binding.evidence.v1",
+                "source": "mounts/zen.pcm",
+                "component": "ZenWindow",
+                "target": "dom",
+                "complete": true,
+                "pcm_components": ["ZenWindow"],
+                "provenance": {{
+                    "inputs": [
+                        {{ "path": "mounts/zen.pcm", "sha256": "sha256:{sha_zen}" }},
+                        {{ "path": "mounts/zen/chat.pcm", "sha256": "sha256:{sha_chat}" }},
+                        {{ "path": "mounts/zen/nested/row.pcm", "sha256": "sha256:{sha_row}" }},
+                        {{ "path": "mounts/zen/sidebar.pcm", "sha256": "sha256:{sha_sidebar}" }},
+                        {{ "path": "mounts/{spoof_name}", "sha256": "sha256:{spoof_sha}" }}
+                    ],
+                    "outputs": [{{ "path": "zen.mount.dom.ts", "sha256": "sha256:{sha_out}" }}]
+                }},
+                "mounted_instances": [{{ "instance": "ZenWindow", "component": "ZenWindow" }}],
+                "edges": []
+            }}"#
+        ))
+        .unwrap();
+        let mut expected = all_expected_pcms.clone();
+        expected.push(mounts_dir.join(spoof_name));
+        let rep_spoof = checker::check_rail(
+            &rail,
+            &checker::CheckContext {
+                ui_manifests: vec![ui.clone()],
+                machine_manifests: vec![mach.clone()],
+                binding_evidences: vec![ev_spoof],
+                provenance_base_dir: Some(dir.clone()),
+                require_binding_evidence: true,
+                expected_pcm_files: expected,
+                require_output_provenance: true,
+                ..Default::default()
+            },
+        );
+        assert_eq!(rep_spoof.outcome, checker::CheckOutcome::Incomplete, "{spoof_name}: {:?}", rep_spoof.diagnostics);
+        assert!(
+            rep_spoof.diagnostics.iter().any(|d| {
+                d.code == "RAIL-BINDING-INCOMPLETE"
+                    && d.evidence
+                        .as_deref()
+                        .map(|e| e.starts_with("expected_pcm:missing:") && e.contains(spoof_name))
+                        .unwrap_or(false)
+            }),
+            "{spoof_name} must not bypass --expected-pcm as a fragment: {:?}",
+            rep_spoof.diagnostics
+        );
+    }
+
+    // 6. Orphan fragment-only `.pcm` in `mounts/` (not listed in any root binding's
+    //    `provenance.inputs`) -> INCOMPLETE (`expected_pcm:missing`)
+    std::fs::write(zen_dir.join("orphan.pcm"), b"submount Orphan: ZenSidebar {}\n").unwrap();
+    let mut expected_with_orphan = all_expected_pcms.clone();
+    expected_with_orphan.push(zen_dir.join("orphan.pcm"));
+    let rep_orphan = checker::check_rail(
+        &rail,
+        &checker::CheckContext {
+            ui_manifests: vec![ui.clone()],
+            machine_manifests: vec![mach.clone()],
+            binding_evidences: vec![make_valid_ev()],
+            provenance_base_dir: Some(dir.clone()),
+            require_binding_evidence: true,
+            expected_pcm_files: expected_with_orphan,
+            require_output_provenance: true,
+            ..Default::default()
+        },
+    );
+    assert_eq!(rep_orphan.outcome, checker::CheckOutcome::Incomplete, "{:?}", rep_orphan.diagnostics);
+    assert!(
+        rep_orphan
+            .diagnostics
+            .iter()
+            .any(|d| d.code == "RAIL-BINDING-INCOMPLETE" && d.message.contains("orphan.pcm")),
+        "{:?}",
+        rep_orphan.diagnostics
+    );
+
+    // 7. Invalid `source` values (non-string, null, empty, non-`.pcm`, escaping `..`) -> INCOMPLETE
+    for bad_source_json in [
+        "123",
+        "null",
+        r#""""#,
+        r#""ui.manifest.v1.json""#,
+        r#""../outside.pcm""#,
+    ] {
+        let ev_bad_source = json::parse_json(&format!(
+            r#"{{
+                "schema": "binding.evidence.v1",
+                "source": {bad_source_json},
+                "component": "ZenWindow",
+                "target": "dom",
+                "complete": true,
+                "provenance": {{
+                    "inputs": [{{ "path": "mounts/zen.pcm", "sha256": "sha256:{sha_zen}" }}]
+                }},
+                "mounted_instances": [{{ "instance": "ZenWindow", "component": "ZenWindow" }}],
+                "edges": []
+            }}"#
+        ))
+        .unwrap();
+        let rep_bs = checker::check_rail(
+            &rail,
+            &checker::CheckContext {
+                ui_manifests: vec![ui.clone()],
+                machine_manifests: vec![mach.clone()],
+                binding_evidences: vec![ev_bad_source],
+                provenance_base_dir: Some(dir.clone()),
+                require_binding_evidence: true,
+                ..Default::default()
+            },
+        );
+        assert_eq!(rep_bs.outcome, checker::CheckOutcome::Incomplete, "source={bad_source_json}: {:?}", rep_bs.diagnostics);
+        assert!(
+            rep_bs.diagnostics.iter().any(|d| {
+                d.code == "RAIL-BINDING-INCOMPLETE"
+                    && d.evidence.as_deref() == Some("binding:ZenWindow:invalid_source")
+            }),
+            "source={bad_source_json}: {:?}",
+            rep_bs.diagnostics
+        );
+    }
+
+    // 8. `source` omitted from `provenance.inputs` (not cryptographically hashed!) -> INCOMPLETE
+    let ev_unhashed_source = json::parse_json(&format!(
+        r#"{{
+            "schema": "binding.evidence.v1",
+            "source": "mounts/zen.pcm",
+            "component": "ZenWindow",
+            "target": "dom",
+            "complete": true,
+            "provenance": {{
+                "inputs": [{{ "path": "mounts/zen/sidebar.pcm", "sha256": "sha256:{sha_sidebar}" }}]
+            }},
+            "mounted_instances": [{{ "instance": "ZenWindow", "component": "ZenWindow" }}],
+            "edges": []
+        }}"#
+    ))
+    .unwrap();
+    let rep_unhashed = checker::check_rail(
+        &rail,
+        &checker::CheckContext {
+            ui_manifests: vec![ui.clone()],
+            machine_manifests: vec![mach.clone()],
+            binding_evidences: vec![ev_unhashed_source],
+            provenance_base_dir: Some(dir.clone()),
+            require_binding_evidence: true,
+            ..Default::default()
+        },
+    );
+    assert_eq!(rep_unhashed.outcome, checker::CheckOutcome::Incomplete, "{:?}", rep_unhashed.diagnostics);
+    assert!(
+        rep_unhashed.diagnostics.iter().any(|d| {
+            d.code == "RAIL-BINDING-INCOMPLETE"
+                && d.evidence.as_deref() == Some("binding:ZenWindow:source_missing_from_provenance")
+        }),
+        "{:?}",
+        rep_unhashed.diagnostics
+    );
+
+    // 9. Fragment-only `.pcm` masquerading as owning `source` -> INCOMPLETE (`fragment_as_owner`)
+    let ev_frag_source = json::parse_json(&format!(
+        r#"{{
+            "schema": "binding.evidence.v1",
+            "source": "mounts/zen/sidebar.pcm",
+            "component": "ZenWindow",
+            "target": "dom",
+            "complete": true,
+            "provenance": {{
+                "inputs": [{{ "path": "mounts/zen/sidebar.pcm", "sha256": "sha256:{sha_sidebar}" }}]
+            }},
+            "mounted_instances": [{{ "instance": "ZenWindow", "component": "ZenWindow" }}],
+            "edges": []
+        }}"#
+    ))
+    .unwrap();
+    let rep_frag_owner = checker::check_rail(
+        &rail,
+        &checker::CheckContext {
+            ui_manifests: vec![ui],
+            machine_manifests: vec![mach],
+            binding_evidences: vec![ev_frag_source],
+            provenance_base_dir: Some(dir.clone()),
+            require_binding_evidence: true,
+            ..Default::default()
+        },
+    );
+    assert_eq!(rep_frag_owner.outcome, checker::CheckOutcome::Incomplete, "{:?}", rep_frag_owner.diagnostics);
+    assert!(
+        rep_frag_owner.diagnostics.iter().any(|d| {
+            d.code == "RAIL-BINDING-INCOMPLETE"
+                && d.evidence.as_deref() == Some("binding:ZenWindow:fragment_as_owner")
+        }),
+        "{:?}",
+        rep_frag_owner.diagnostics
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}

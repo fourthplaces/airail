@@ -320,7 +320,7 @@ fn collect_pcm_files_recursive(
             .map_err(|e| format!("failed to inspect '{}': {e}", p.display()))?;
         if meta.is_dir() {
             collect_pcm_files_recursive(&p, visited, out)?;
-        } else if p.extension().and_then(|e| e.to_str()) == Some("pcm") {
+        } else if airail_core::pcm::is_pcm_file_path(&p) {
             let canon = fs::canonicalize(&p)
                 .map_err(|e| format!("failed to canonicalize '{}': {e}", p.display()))?;
             out.push(canon);
@@ -533,7 +533,7 @@ fn parse_check_args(args: &[String], cmd_name: &str) -> ParsedCheckArgs {
                     }
                     ctx.expected_pcm_files.extend(found);
                 } else if meta.is_file() {
-                    if path.extension().and_then(|e| e.to_str()) != Some("pcm") {
+                    if !airail_core::pcm::is_pcm_file_path(&path) {
                         eprintln!(
                             "rail {cmd_name}: --expected-pcm file '{}' must have a .pcm extension",
                             path.display()
